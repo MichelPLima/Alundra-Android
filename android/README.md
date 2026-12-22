@@ -1,7 +1,8 @@
 # Alundra para Android
 
 Port do [Alundra-Recomp](https://github.com/Benexdrake/Alundra-Recomp) para Android (arm64, Android 10+). Roda o
-**Alundra (USA) (Rev 1)**, em inglês, e a **Alundra – Definitive Edition 4.1 (PT-BR)**, da Epix Digital Studio. O app não leva disco, dado do jogo nem código
+**Alundra – Definitive Edition 4.1**, da Epix Digital Studio, em inglês (USA) ou português (PT-BR), e também o
+**Alundra (USA) (Rev 1)** original. O app não leva disco, dado do jogo nem código
 derivado dele: cada pessoa usa o próprio disco.
 
 | Build | Como roda o jogo | Para quem |
@@ -12,15 +13,16 @@ derivado dele: cada pessoa usa o próprio disco.
 ## Usar
 
 1. **Importar jogo**: escolha o `.bin` (ou `.zip`) do seu *Alundra (USA) (Rev 1)*.
-2. **Jogar**, em inglês.
+2. **Importar jogo** de novo: escolha o `.xdelta` da Definitive Edition 4.1, USA ou PT-BR, extraído do `.rar` do
+   [GitHub do projeto](https://github.com/Pixelplix93/Alundra-Definitive-Edition). O app monta e confere o disco.
+3. **Jogar**.
 
-Para jogar em português, use **Importar jogo** de novo e escolha o `.xdelta` da Definitive Edition 4.1 (PT-BR), extraído do
-`.rar` do [GitHub do projeto](https://github.com/Pixelplix93/Alundra-Definitive-Edition). O app monta e confere o disco. Quem
-já tem o `.bin` da 4.1 PT-BR pronto importa só ele.
+Quem já tem o `.bin` da 4.1 pronto importa só ele. Para jogar o disco original, pule o passo 2.
 
 O app guarda um disco por vez: importar outra edição troca a cópia dele, sem mexer no arquivo original. Cada edição tem os
-seus saves (`saves/` para a PT-BR, `saves/usa/` para a USA), que continuam lá depois da troca. As outras edições da
-Definitive Edition e o disco europeu ainda não são aceitos.
+seus saves (`saves/` para a PT-BR, `saves/de-usa/` para a 4.1 em inglês e `saves/usa/` para o disco original), que continuam lá
+depois da troca. Para mudar de edição com o `.xdelta`, importe antes o disco USA. As outras línguas da Definitive Edition e o
+disco europeu ainda não são aceitos.
 
 - Menu do motor (vídeo, som, mods e trapaças): botão **Voltar**, **Select+L3** no controle ou **☰** na tela. Segurar
   Voltar ou ☰ pergunta se quer sair.
@@ -58,7 +60,11 @@ Atualizar pelo app troca um build `debug` pelo público, que roda interpretado.
 O menu é o executável principal (`game.toml`); os outros são pré-compilados por `aot/overlays.json`. Fácil e Difícil
 diferem em duas palavras de dados, então um só código serve aos dois. O que não estiver compilado roda no interpretador.
 
-No disco USA (`game-usa.toml`), `SLUS_005.53` já é a abertura, em `0x80020000`, e carrega o jogo de `ALUN_CD.EXE`. Esse
+A 4.1 em inglês tem o mesmo menu e o mesmo jogo da PT-BR, byte a byte; mudam a abertura (`EASY_005.53`/`HARD_005.53`), os
+dados de `CLOSING` e os textos. Por isso a configuração dela, `game-de-usa.toml`, é o `game.toml` com outra pasta de saves,
+gravada por `tools/nativo.py`.
+
+No disco USA original (`game-usa.toml`), `SLUS_005.53` já é a abertura, em `0x80020000`, e carrega o jogo de `ALUN_CD.EXE`. Esse
 programa é o `EASY_CD` com duas palavras diferentes em 176.128, então os mods e o código nativo do build `debug` servem para
 ele. A abertura não é compilada: roda no interpretador, e por isso o arquivo define `overlay_region_floor`.
 

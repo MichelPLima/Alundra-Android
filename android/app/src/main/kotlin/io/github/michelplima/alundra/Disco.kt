@@ -17,12 +17,13 @@ import java.util.zip.ZipInputStream
 
 /**
  * O disco do jogo, em files/disc/. Fica um por vez: importar outra edição troca a que está lá, e cada uma tem os seus
- * cartões de memória. A Definitive Edition também pode sair do disco americano com o .xdelta oficial, aplicado aqui.
+ * cartões de memória. As Definitive Editions também podem sair do disco americano com o .xdelta oficial, aplicado aqui.
  */
 object Disco {
     /** [config] é o arquivo de configuração do motor para este disco. */
     enum class Edicao(val arquivo: String, val tamanho: Long, val sha256: String, val config: String, val nome: Int, val pronta: Int) {
         USA(BuildConfig.USA_ARQUIVO, BuildConfig.USA_TAMANHO, BuildConfig.USA_SHA256, "game-usa.toml", R.string.disco_usa, R.string.usa_ok),
+        DE_USA(BuildConfig.DE_USA_ARQUIVO, BuildConfig.DE_USA_TAMANHO, BuildConfig.DE_USA_SHA256, "game-de-usa.toml", R.string.disco_de_usa, R.string.de_usa_ok),
         PTBR(BuildConfig.PTBR_ARQUIVO, BuildConfig.PTBR_TAMANHO, BuildConfig.PTBR_SHA256, "game.toml", R.string.disco_ptbr, R.string.ptbr_ok),
     }
 
@@ -94,22 +95,20 @@ object Disco {
     }
 
     private fun aplicarPatch(c: Context, patch: InputStream, progresso: (Int) -> Unit): Int {
-        val destino = Edicao.PTBR
-        when(edicao(c)) {
-            destino -> return destino.pronta
-            Edicao.USA -> {}
-            else -> return R.string.patch_sem_disco
-        }
-        if(!cabe(c, destino.tamanho)) return R.string.sem_espaco
+        if(edicao(c) != Edicao.USA) return R.string.patch_sem_disco
+        val possiveis = Edicao.entries - Edicao.USA // só o resultado diz de qual edição é o patch
+        val maior = possiveis.maxOf { it.tamanho }
+        if(!cabe(c, maior)) return R.string.sem_espaco
         val temp = File(pasta(c), "importando.parte")
         try {
             val hash = FileChannel.open(bin(c, Edicao.USA).toPath(), StandardOpenOption.READ).use { canal ->
                 val origem = canal.map(FileChannel.MapMode.READ_ONLY, 0, canal.size())
                 gravar(temp) { saida ->
-                    Vcdiff(patch, origem).aplicar(saida) { progresso((it * 1000 / destino.tamanho).toInt()) }
+                    Vcdiff(patch, origem).aplicar(saida) { progresso((it * 1000 / maior).toInt()) }
                 }
             }
-            return if(hash == destino.sha256) concluir(c, temp, destino) else R.string.patch_errado
+            val edicao = possiveis.find { it.sha256 == hash } ?: return R.string.patch_errado
+            return concluir(c, temp, edicao)
         } finally {
             temp.delete()
         }
@@ -118,7 +117,7 @@ object Disco {
     private fun concluir(c: Context, temp: File, edicao: Edicao): Int {
         mover(temp, bin(c, edicao))
         gravarCue(c, edicao)
-        // Só a cópia do app; os saves da outra edição ficam
+        // Só a cópia do app; os saves das outras edições ficam
         for(outra in Edicao.entries - edicao) { bin(c, outra).delete(); cue(c, outra).delete() }
         return edicao.pronta
     }
