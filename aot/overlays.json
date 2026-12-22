@@ -1,0 +1,105 @@
+{
+  "schema": "psxrecomp AOT methods v1",
+  "game_id": "SLUS-00553",
+  "_comment": [
+    "Alundra Definitive Edition 4.1 (PT-BR). O menu (executavel principal) e os programas abaixo se carregam",
+    "por nome (cdrom:\\\\NOME) no endereco do cabecalho PS-X EXE, 0x80020000.",
+    "Os excluidos tem o mesmo codigo de um incluido: a protecao por bytes do trecho compilado vale para os dois."
+  ],
+  "disc_hashes": {
+    "sha256": "6b995574535530afe71d9969b19c4c09707700ae7c947ff655e89aa61cc2165b"
+  },
+  "strict_bounds": true,
+  "images": [
+    {
+      "method": "psx_exe",
+      "files": [
+        "EASY_BRA.26"
+      ],
+      "excluded_ranges": [
+        {
+          "start": "0x80042ddc",
+          "end": "0x8014e800",
+          "sha256": "d7c86f1e3e6da0a063c6c525700e29fc825e21e424b3789707a9cdd9939f739d",
+          "reason": "Depois da ultima funcao (ultimo jr ra): graficos, sons e tabelas, sem codigo"
+        }
+      ]
+    },
+    {
+      "method": "psx_exe",
+      "files": [
+        "EASY_CD.EXE"
+      ],
+      "excluded_ranges": [
+        {
+          "start": "0x8009aefc",
+          "end": "0x800cc000",
+          "sha256": "f2f9dc33122aa1636d845026472ef54d1360c0b9087fff0f1b0efe2548a0256c",
+          "reason": "Depois da ultima funcao (ultimo jr ra): graficos, sons e tabelas, sem codigo"
+        }
+      ]
+    },
+    {
+      "method": "psx_exe",
+      "files": [
+        "END.EXE"
+      ],
+      "excluded_ranges": [
+        {
+          "start": "0x8003e2a4",
+          "end": "0x8005c000",
+          "sha256": "6a4cc39f4a490f8b2b1058cb80b64ddaf3601bcd1717327ea39ba7c19a557bd1",
+          "reason": "Depois da ultima funcao (ultimo jr ra): graficos, sons e tabelas, sem codigo"
+        }
+      ]
+    },
+    {
+      "method": "psx_exe",
+      "files": [
+        "CLOSING.EXE"
+      ],
+      "excluded_ranges": [
+        {
+          "start": "0x80038e94",
+          "end": "0x801b7000",
+          "sha256": "7740713bab9f2584a0440172a3dc1f00a5ceb99d303f0fa943e1b5f1de451a8b",
+          "reason": "Depois da ultima funcao (ultimo jr ra): graficos, sons e tabelas, sem codigo"
+        }
+      ]
+    }
+  ],
+  "excluded_files": [
+    {
+      "file": "HARD_BRA.26",
+      "sha256": "fc0857b8ecf65586a471a0ee3acb2c6b5c6cad8e8463de545d5cccb154103c55",
+      "reason": "Igual a EASY_BRA.26, menos o nome do proximo programa (0x80020390)"
+    },
+    {
+      "file": "HARD_CD.EXE",
+      "sha256": "ba30922d68d2e2d22ebc52ee57f274383674e791c05c85ccba942987807fab98",
+      "reason": "Igual a EASY_CD.EXE, menos o nome da tabela de dificuldade (0x80023EBC)"
+    },
+    {
+      "file": "DEBUG.EXE",
+      "sha256": "98c6fa2f5676a9c8a1778f8ead48e9bf4e7fd6427c695dc862fe42baf3003f50",
+      "reason": "Identico a EASY_CD.EXE"
+    },
+    {
+      "file": "INTRO.EXE",
+      "sha256": "c5617d5dc036e8fccd9b97d3a872ce32288967c78a35c5a6e5c3c3314c5cfc0d",
+      "reason": "Igual a END.EXE, menos os nomes do video e do proximo programa (0x80020004)"
+    },
+    {
+      "file": "SUNNIX.EXE",
+      "sha256": "be2f926aee2bd431ffb092578c4bac7f74fb1a09dd92a6431f9e7d41682c1c04",
+      "reason": "Identico ao menu (SLUS_005.53)"
+    },
+    {
+      "file": "EPIX.EXE",
+      "sha256": "be2f926aee2bd431ffb092578c4bac7f74fb1a09dd92a6431f9e7d41682c1c04",
+      "reason": "Identico ao menu (SLUS_005.53)"
+    }
+  ],
+  "expected_records": 4,
+  "static_output": "build/generated/game/overlays_static.c"
+}

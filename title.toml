@@ -1,0 +1,11 @@
+[title]
+name = "Alundra"
+executable = "Alundra"
+window_title = "Alundra"
+icon = "assets/alundra.ico"
+
+[build]
+hook_globs = ["mods/alundra_*.c"]
+static_overlays = true
+# So a OpenBIOS (livre): nenhuma BIOS da Sony e usada.
+bios_stems = ["OpenBIOS"]

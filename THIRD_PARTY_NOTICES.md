@@ -10,6 +10,8 @@ the game imagery in screenshots.
 | PSXRecomp, the pinned runtime and recompiler | [PolyForm Noncommercial 1.0.0](psxrecomp/LICENSE) |
 | recomp-ui | See the license in the `recomp-ui` submodule |
 | OpenBIOS and its bundled components | [OpenBIOS notice](psxrecomp/bios/OpenBIOS.LICENSE) |
+| Android layer of the runtime (fibers, OpenGL ES, relaunch), in `patches/psxrecomp.patch` | From [Saiyuki Journey West Recomp](https://github.com/LUUKASR1/saiyuki-journey-west-recomp), [MIT, © 2026 LUUKASR1](android/licencas/saiyuki-recomp.txt) |
+| SDL3, in the Android app | [zlib](https://github.com/libsdl-org/SDL/blob/main/LICENSE.txt) |
 | Runtime libraries and bundled toolchain | [Framework attribution](psxrecomp/THIRD_PARTY_ATTRIBUTION.md) |
 
 Release packages stage the project license alongside `bios/OpenBIOS.LICENSE`,

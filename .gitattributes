@@ -1,0 +1,3 @@
+# Os patches precisam chegar byte a byte ao git apply
+patches/*.patch -text
+android/gradlew text eol=lf

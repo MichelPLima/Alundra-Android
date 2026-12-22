@@ -1,0 +1,21 @@
+format_version = 2
+
+# Padrao de uma instalacao nova; depois valem as escolhas do jogador.
+# Gravar replays e diagnostico custa escrita constante no armazenamento.
+[[package]]
+id = "psx.integration.playable-replays"
+version = "1.0.0"
+
+[[package]]
+id = "slus-00553.diagnostics"
+version = "1.0.0"
+
+[[feature]]
+package_id = "psx.integration.playable-replays"
+id = "playable-replays"
+enabled = false
+
+[[feature]]
+package_id = "slus-00553.diagnostics"
+id = "recording"
+enabled = false

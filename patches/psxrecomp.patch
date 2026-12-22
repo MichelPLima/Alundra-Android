@@ -1,0 +1,2676 @@
+diff --git a/runtime/include/gpu.h b/runtime/include/gpu.h
+index 13913753..20c125c7 100644
+--- a/runtime/include/gpu.h
++++ b/runtime/include/gpu.h
+@@ -545,6 +545,9 @@ void gpu_ws_set_local_viewport_state_gate(uint32_t addr,
+ void gpu_ws_set_nw_hud_corners(int on);
+ void gpu_ws_tag_hud_primitive(uint32_t primitive, int edge);
+ void gpu_ws_tag_world_primitive(uint32_t primitive, int is_world);
++/* Packet (P_TAG address) to draw with xBR texture sampling this frame. */
++void gpu_tag_smooth_primitive(uint32_t primitive);
++void gpu_tag_lit_primitive(uint32_t primitive);
+ void gpu_ws_set_adaptive_backdrop_preload(int enabled);
+ /* Explicit screen-space HUD packet anchor from a trusted title plugin.
+  * Native-wide translates; projection-and-stretch scales about the anchor.
+diff --git a/runtime/include/gpu_hd_textures.h b/runtime/include/gpu_hd_textures.h
+index eb2f0c17..5955154d 100644
+--- a/runtime/include/gpu_hd_textures.h
++++ b/runtime/include/gpu_hd_textures.h
+@@ -76,6 +76,16 @@ void gpu_hd_textures_restage(void);
+ int gpu_hd_textures_residency_save(uint8_t** data, size_t* size);
+ int gpu_hd_textures_residency_load(const uint8_t* data, size_t size);
+ 
++/* HD text glyphs reported by a title's text renderer (see mod_plugins.h,
++ * psx_mod_hd_glyph_*). Classes: 0 empty, 1..3 the placement's palette
++ * indices (1 is painted last; it must be the glyph's main ink). native is w*h,
++ * hd is (w*scale) x (draw_h*scale); draw_h >= h lets descenders overhang. */
++int gpu_hd_glyph_define(uint16_t id, uint8_t w, uint8_t h, uint8_t draw_h,
++                        uint8_t scale, const uint8_t* native, const uint8_t* hd);
++void gpu_hd_glyph_place(uint16_t id, uint16_t texel_x, uint16_t y,
++                        uint8_t index1, uint8_t index2, uint8_t index3);
++void gpu_hd_glyph_clear(void);
++
+ typedef struct GpuHdTextureImage {
+     const uint8_t* rgba;
+     uint32_t width, height, stride;
+diff --git a/runtime/include/gpu_render.h b/runtime/include/gpu_render.h
+index 3cc0ff49..c48102aa 100644
+--- a/runtime/include/gpu_render.h
++++ b/runtime/include/gpu_render.h
+@@ -57,6 +57,7 @@ void gr_set_color_modulation(int r, int g, int b, int raw_texture);
+  * tracking, the software path's native VRAM write). enabled == 0 clears the
+  * override. Backends that do not implement it ignore the call, so the integer
+  * path is what they draw. The override is consumed by the next triangle. */
++void gr_set_prim_smooth(int on);
+ void gr_set_precise_triangle(int enabled,
+                              int32_t x0, int32_t y0,
+                              int32_t x1, int32_t y1,
+@@ -253,6 +254,12 @@ typedef struct GpuRenderBackend {
+                                int raw, int semi);
+     /* Appended: gr_display_mode_changed. NULL = nothing to hand over. */
+     void (*display_mode_changed)(void);
++    /* Appended: gr_set_prim_smooth. Following textured draws use xBR texture
++     * sampling (title-tagged 2D art such as a HUD) until cleared. NULL = the
++     * backend keeps its configured filter. The argument is a flag set: bit 0
++     * smooth sampling, bit 1 lit scenery (marks the post-effect mask like a
++     * 3D primitive, for titles whose projection carries no depth). */
++    void (*set_prim_smooth)(int on);
+ } GpuRenderBackend;
+ 
+ enum { GR_HD_NOTE_INVALIDATE = 0, GR_HD_NOTE_TRACK_UPLOAD = 1,
+diff --git a/runtime/include/mod_plugins.h b/runtime/include/mod_plugins.h
+index ea99a41b..47c30420 100644
+--- a/runtime/include/mod_plugins.h
++++ b/runtime/include/mod_plugins.h
+@@ -84,6 +84,12 @@ typedef struct PSXModNativeInstructionAdapter {
+ int psx_mod_instruction_range_has_unhandled_hook(uint32_t begin, uint32_t end,
+     const PSXModNativeInstructionAdapter *handled, uint32_t count);
+ extern uint32_t g_psx_mod_instruction_hooks;
++/* One bit per word address modulo 128 KB (bits that every RAM mirror shares): set
++ * when some active hook may sit there. The interpreter asks this first, so an
++ * instruction without a hook costs one load instead of a search. */
++extern uint32_t g_psx_mod_instruction_filter[1024];
++#define PSX_MOD_INSTRUCTION_MAYBE(pc) \
++    ((g_psx_mod_instruction_filter[((pc) >> 7) & 1023u] >> (((pc) >> 2) & 31u)) & 1u)
+ /* Redirect one audited load/store's effective address without changing its
+  * base register, destination, data, branch state or timing. Registration and
+  * live RAM must match the complete instruction. Native code instruments sites
+@@ -495,6 +501,26 @@ int psx_mod_extend_nclip_for_quad_vertex(const struct CPUState* cpu, uint32_t ve
+ /* Exclude a known world packet from screen-space backdrop stretching, even
+  * if it sorts before the first shaded polygon. Zero clears a recycled tag. */
+ void psx_mod_tag_world_primitive(uint32_t primitive, int is_world);
++/* Draw one packet (P_TAG address) with edge-directed xBR texture sampling,
++ * for 2D art such as a HUD. Tag it each frame after the title built it.
++ * Renderers without xBR keep their configured filter. */
++void psx_mod_tag_smooth_primitive(uint32_t primitive);
++/* Mark one packet (P_TAG address) as lit scenery for this frame: the
++ * post-effect `mask` input treats it like a 3D primitive, so a title whose
++ * projection carries no depth (an orthographic camera) can still light its
++ * world while its HUD stays untouched. OpenGL only. */
++void psx_mod_tag_lit_primitive(uint32_t primitive);
++/* HD text: a title's own glyph renderer reports each glyph it just wrote to
++ * 4bpp VRAM at absolute texel (x, y), with the palette index of each class. While VRAM still holds that glyph, OpenGL HD-texture draws sampling
++ * it show the defined high-resolution shape in the draw's own palette.
++ * Requires an active HD texture session with replacements. Host state only.
++ * Classes: 0 empty, 1..3 (1 = main ink, painted last; verification needs it);
++ * native w*h, hd (w*scale)*(draw_h*scale). */
++int psx_mod_hd_glyph_define(uint16_t id, uint8_t w, uint8_t h, uint8_t draw_h,
++                            uint8_t scale, const uint8_t* native, const uint8_t* hd);
++void psx_mod_hd_glyph_place(uint16_t id, uint16_t texel_x, uint16_t y,
++                            uint8_t index1, uint8_t index2, uint8_t index3);
++void psx_mod_hd_glyph_clear(void);
+ /* A 15-bit sprite (P_TAG address) that copies a framebuffer 1:1, such as a
+  * motion trail: native-wide continues it into the bands. Tag it each frame
+  * after the title built it; inert at native 4:3. */
+diff --git a/runtime/include/ws_primitive_roles.h b/runtime/include/ws_primitive_roles.h
+index f13103fb..17246068 100644
+--- a/runtime/include/ws_primitive_roles.h
++++ b/runtime/include/ws_primitive_roles.h
+@@ -11,6 +11,8 @@ typedef struct {
+     uint32_t key, stamp;
+     int8_t hud_edge;
+     uint8_t world;
++    uint8_t smooth; /* title asks for edge-directed (xBR) texture sampling */
++    uint8_t lit;    /* title marks lit scenery: counts as 3D in the post-effect mask */
+ } WsPrimitiveRole;
+ 
+ static inline WsPrimitiveRole* ws_role_write(WsPrimitiveRole* tags,
+@@ -27,6 +29,8 @@ static inline WsPrimitiveRole* ws_role_write(WsPrimitiveRole* tags,
+     if (tag->key != key || tag->stamp != now) {
+         tag->hud_edge = 0;
+         tag->world = 0;
++        tag->smooth = 0;
++        tag->lit = 0;
+     }
+     tag->key = key;
+     tag->stamp = now;
+diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
+index 43e71845..8a9cae40 100644
+--- a/runtime/runtime.cmake
++++ b/runtime/runtime.cmake
+@@ -1882,12 +1882,25 @@ function(psxrecomp_add_runtime_target target)
+         list(APPEND PSXRT_EXCLUDE_BUILTIN_MODS psx.integration.debug-server)
+         list(REMOVE_DUPLICATES PSXRT_EXCLUDE_BUILTIN_MODS)
+     endif()
++    if(ANDROID)
++        # Android: SDL's Java activity loads the game as libmain.so and calls
++        # its SDL_main.
++        add_library(${target} SHARED
++            ${PSXRECOMP_RUNTIME_SOURCES}
++            ${mode_source}
++            ${generated_sources}
++            ${PSXRT_EXTRAS_SOURCES}
++        )
++        set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
++        target_link_libraries(${target} PRIVATE android log)
++    else()
+     add_executable(${target}
+         ${PSXRECOMP_RUNTIME_SOURCES}
+         ${mode_source}
+         ${generated_sources}
+         ${PSXRT_EXTRAS_SOURCES}
+     )
++    endif()
+     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+         # These runtime adapters use the legacy header-only fmt copy. Its
+         # compile-time parser forms an end-iterator reference, rejected by
+diff --git a/runtime/src/dirty_ram_interp.c b/runtime/src/dirty_ram_interp.c
+index 6692f35d..f53ca55b 100644
+--- a/runtime/src/dirty_ram_interp.c
++++ b/runtime/src/dirty_ram_interp.c
+@@ -62,6 +62,14 @@ static void board_native_required(CPUState *cpu, uint32_t pc) {
+ #include "mod_plugins.h"       /* instruction guards and effective-address adapters */
+ #include "mod_immediate.h"     /* [[mod_immediate.sites]] selectors */
+ 
++extern uint64_t g_psx_interpreted_unchecked;   /* execution_counts.c */
++
++/* These hooks return at once while PGXP is off, which is most of the time: test
++ * the same switch here and save the call on every interpreted instruction. */
++#define psx_pgxp_alu(...)   do { if (psx_pgxp_plain_enabled) (psx_pgxp_alu)(__VA_ARGS__); } while (0)
++#define psx_pgxp_load(...)  do { if (psx_pgxp_plain_enabled) (psx_pgxp_load)(__VA_ARGS__); } while (0)
++#define psx_pgxp_store(...) do { if (psx_pgxp_plain_enabled) (psx_pgxp_store)(__VA_ARGS__); } while (0)
++
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -115,9 +123,16 @@ extern int g_ls_replay_active;     /* defined in the lockstep section; used by e
+  * generated overlay DLLs deliberately batch psx_advance_cycles() through a
+  * DLL-local accumulator and must never bind directly to runtime cycle state. */
+ #if defined(PSX_NO_DEBUG_TOOLS) && !defined(PSX_COSIM) && !STARVATION_RING_ENABLED
+-extern uint64_t g_psx_cycle_fast_limit;
+ extern int g_event_step_conservative;
++#if defined(PSX_OBSERVATION_TIME) && PSX_OBSERVATION_TIME
++#define INTERP_NEXT_DEADLINE() psx_next_cycle_sample
++#else
++#define INTERP_NEXT_DEADLINE() psx_next_service_cycle
++#endif
+ 
++#if defined(__GNUC__) || defined(__clang__)
++__attribute__((always_inline))
++#endif
+ static inline void interp_cyc_step(CPUState *cpu, uint32_t reg_mask) {
+     uint8_t w = cpu->read_absorb_which;
+     if (cpu->read_absorb[w]) {
+@@ -129,9 +144,11 @@ static inline void interp_cyc_step(CPUState *cpu, uint32_t reg_mask) {
+             psx_cyc_lds(cpu);
+             return;
+         }
+-        uint64_t next = psx_cycle_count + 1u;
+-        if (!g_event_step_conservative && g_psx_cycle_fast_limit != 0u &&
+-            next <= g_psx_cycle_fast_limit) {
++        /* psx_advance_cycles(1) with its usual answer first: no batch to publish
++         * and the next deadline still ahead, so the charge is one add. */
++        const uint64_t next = psx_cycle_count + 1u;
++        if (next < INTERP_NEXT_DEADLINE() && !g_psx_cyc_batch &&
++            !(g_event_step_conservative | psx_in_device_service | g_psx_guest_time_frozen)) {
+             psx_cycle_count = next;
+         } else {
+             psx_advance_cycles(1u);
+@@ -1673,6 +1690,272 @@ static int exec_one(CPUState *cpu, uint32_t pc, uint32_t *next_pc_out) {
+     return exec_one_fetched(cpu, pc, fetch_word(pc & 0x1FFFFFFFu), next_pc_out);
+ }
+ 
++/* ===== Fast path for plain instructions =====
++ *
++ * A game that runs wholly on this interpreter (no recompiled code in the build)
++ * spends most of its time in the per-instruction checks of exec_one_fetched,
++ * not in the instructions. interp_fast runs the common ones, ALU, main loads
++ * and stores, branches and jumps, with exactly the same guest-visible result:
++ * the same I-cache and cycle charges in the same order, the same load-delay
++ * token. It refuses, before touching anything, whatever needs the full path:
++ * a delay slot that reads the pending register, an address error, an
++ * instruction with a hook. PSX_INTERP_FAST_CHECK (test builds) runs both paths
++ * on every instruction and compares them. */
++#if defined(PSX_NO_DEBUG_TOOLS) && !defined(PSX_COSIM) && !STARVATION_RING_ENABLED && \
++    !defined(PSX_QA_STOP_ON_MISS) && defined(PSX_ENABLE_BLOCK_CYCLES) && \
++    !PSX_BOARD_EXTERNAL && (defined(__GNUC__) || defined(__clang__))
++#define INTERP_FAST 1
++#else
++#define INTERP_FAST 0
++#endif
++
++#if INTERP_FAST
++extern int psx_ws_interp_has_sites(void);
++static int s_fast_allowed;   /* no widescreen site: refreshed once per frame */
++static uint64_t s_fast_frame = UINT64_MAX;
++
++static inline void interp_fast_refresh(void) {
++    if (s_fast_frame != (uint64_t)s_frame_count) {
++        s_fast_frame = (uint64_t)s_frame_count;
++        s_fast_allowed = !psx_ws_interp_has_sites();
++    }
++}
++
++/* Switches that may move inside a frame, and a hook on this very instruction. */
++#define INTERP_FAST_OK(pc) (s_fast_allowed && \
++    !(psx_pgxp_plain_enabled | g_psx_mod_immediate_live | \
++      g_psx_draw_distance_clamp_live | g_ls_replay_active) && \
++    !PSX_MOD_INSTRUCTION_MAYBE(pc))
++
++enum { FC_NO, FC_ALU, FC_LOAD, FC_STORE, FC_BRANCH };
++static const uint8_t s_fast_op[64] = {
++    [0x01] = FC_BRANCH, [0x02] = FC_BRANCH, [0x04] = FC_BRANCH, [0x05] = FC_BRANCH,
++    [0x06] = FC_BRANCH, [0x07] = FC_BRANCH,
++    [0x08] = FC_ALU, [0x09] = FC_ALU, [0x0A] = FC_ALU, [0x0B] = FC_ALU,
++    [0x0C] = FC_ALU, [0x0D] = FC_ALU, [0x0E] = FC_ALU, [0x0F] = FC_ALU,
++    [0x20] = FC_LOAD, [0x21] = FC_LOAD, [0x23] = FC_LOAD, [0x24] = FC_LOAD,
++    [0x25] = FC_LOAD, [0x28] = FC_STORE, [0x29] = FC_STORE, [0x2B] = FC_STORE,
++};
++static const uint8_t s_fast_special[64] = {
++    [0x00] = FC_ALU, [0x02] = FC_ALU, [0x03] = FC_ALU, [0x04] = FC_ALU,
++    [0x06] = FC_ALU, [0x07] = FC_ALU, [0x08] = FC_BRANCH,
++    [0x20] = FC_ALU, [0x21] = FC_ALU, [0x22] = FC_ALU, [0x23] = FC_ALU,
++    [0x24] = FC_ALU, [0x25] = FC_ALU, [0x26] = FC_ALU, [0x27] = FC_ALU,
++    [0x2A] = FC_ALU, [0x2B] = FC_ALU,
++};
++
++static void exec_delay_slot(CPUState *cpu, uint32_t pc);
++
++/* 0 = refused, nothing changed; 1 = done, go on at pc + 4; 2 = transferred. */
++static inline __attribute__((always_inline))
++int interp_fast(CPUState *cpu, uint32_t pc, uint32_t insn, const int in_slot) {
++    const uint32_t opc = op_field(insn), fnt = funct_field(insn);
++    const unsigned kind = opc ? s_fast_op[opc] : s_fast_special[fnt];
++    if (kind == FC_NO) return 0;
++    /* A load in a delay slot has its own delay slot at the branch target. */
++    if (in_slot && (kind == FC_LOAD || kind == FC_BRANCH)) return 0;
++    const uint32_t rs = rs_field(insn), rt = rt_field(insn), rd = rd_field(insn);
++    const int32_t simm = simm16_field(insn);
++    const uint32_t deps = psx_cyc_dep_res_mask(insn);
++    if (s_ld_pend_armed) {
++        /* Hiding the loaded value only matters to an instruction that names
++         * that register. For any other one the token just expires. */
++        const uint32_t named = kind == FC_LOAD ? (1u << rs) | (1u << rt) : deps;
++        if (s_ld_pend_age != LD_ARMED || ((named >> s_ld_pend_rt) & 1u)) return 0;
++    }
++    uint32_t addr = 0;
++    if (kind == FC_LOAD || kind == FC_STORE) {
++        static const uint8_t align[4] = { 0u, 1u, 0u, 3u };
++        addr = cpu->gpr[rs] + (uint32_t)simm;
++        if (addr & align[opc & 3u]) return 0;
++    } else if (opc == 0u && fnt == 0x08u) {
++        if (cpu->gpr[rs] & 3u) return 0;
++    } else if (opc == 0x01u && rt > 1u) {
++        return 0;
++    }
++
++    /* Accepted. */
++    g_psx_interpreted_unchecked++;
++    const uint32_t ld_step = ++s_ld_step;
++    s_ld_pend_armed = 0;
++    exec_pc_table_record(pc);
++    psx_icache_fetch_interp(cpu, pc);
++    uint32_t *const r = cpu->gpr;
++
++    if (kind == FC_LOAD) {
++        const uint32_t before = r[rt];
++        uint32_t v;
++        switch (opc) {
++        case 0x20: v = (uint32_t)(int32_t)(int8_t)psx_cyc_load_byte(cpu, addr, rt, 1u << rs); break;
++        case 0x21: v = (uint32_t)(int32_t)(int16_t)psx_cyc_load_half(cpu, addr, rt, 1u << rs); break;
++        case 0x23: v = psx_cyc_load_word(cpu, addr, rt, 1u << rs); break;
++        case 0x24: v = psx_cyc_load_byte(cpu, addr, rt, 1u << rs); break;
++        default:   v = psx_cyc_load_half(cpu, addr, rt, 1u << rs); break;
++        }
++        r[rt] = v;
++        r[0] = 0;
++        if (rt != 0u && v != before) {
++            s_ld_pend_rt    = rt;
++            s_ld_pend_val   = v;
++            s_ld_pend_old   = before;
++            s_ld_pend_seq   = ld_step;
++            s_ld_pend_next  = pc + 4u;
++            s_ld_pend_age   = LD_ARMED;
++            s_ld_pend_armed = 1;
++        }
++        return 1;
++    }
++
++    interp_cyc_step(cpu, deps);
++
++    if (kind == FC_STORE) {
++        g_debug_last_store_pc = pc;
++        if (opc == 0x2Bu)      cpu->write_word(addr, r[rt]);
++        else if (opc == 0x29u) cpu->write_half(addr, (uint16_t)r[rt]);
++        else                   cpu->write_byte(addr, (uint8_t)r[rt]);
++        return 1;
++    }
++
++    if (kind == FC_BRANCH) {
++        const uint32_t a = r[rs], b = r[rt];
++        uint32_t target = pc + 4u + ((uint32_t)simm << 2), other = pc + 8u;
++        int taken = 1;
++        switch (opc) {
++        case 0x00: target = other = a; break;
++        case 0x01: taken = rt ? (int32_t)a >= 0 : (int32_t)a < 0; break;
++        case 0x02: target = other = ((pc + 4u) & 0xF0000000u) | (target26(insn) << 2); break;
++        case 0x04: taken = a == b; break;
++        case 0x05: taken = a != b; break;
++        case 0x06: taken = (int32_t)a <= 0; break;
++        default:   taken = (int32_t)a > 0; break;
++        }
++        exec_delay_slot(cpu, pc + 4u);
++        cpu->pc = taken ? target : other;
++        if (s_ld_pend_armed && s_ld_pend_age == LD_UNRESOLVED) {
++            /* As exec_one_fetched: the slot's load is delayed to where this lands. */
++            if (s_ld_pend_seq == ld_step + 1u && s_ld_step == ld_step + 1u) {
++                s_ld_pend_next = cpu->pc;
++                s_ld_pend_age  = LD_ARMED;
++            } else {
++                s_ld_pend_armed = 0;
++                s_ld_pend_age   = LD_ARMED;
++            }
++        }
++        return 2;
++    }
++
++    if (opc == 0u) {
++        const uint32_t a = r[rs], b = r[rt], sh = shamt_field(insn);
++        uint32_t v;
++        switch (fnt) {
++        case 0x00: v = b << sh; break;
++        case 0x02: v = b >> sh; break;
++        case 0x03: v = (uint32_t)((int32_t)b >> sh); break;
++        case 0x04: v = b << (a & 31u); break;
++        case 0x06: v = b >> (a & 31u); break;
++        case 0x07: v = (uint32_t)((int32_t)b >> (a & 31u)); break;
++        case 0x20: case 0x21: v = a + b; break;
++        case 0x22: case 0x23: v = a - b; break;
++        case 0x24: v = a & b; break;
++        case 0x25: v = a | b; break;
++        case 0x26: v = a ^ b; break;
++        case 0x27: v = ~(a | b); break;
++        case 0x2A: v = (int32_t)a < (int32_t)b; break;
++        default:   v = a < b; break;
++        }
++        r[rd] = v;
++    } else {
++        const uint32_t a = r[rs], imm = imm16_field(insn);
++        uint32_t v;
++        switch (opc) {
++        case 0x08: case 0x09: v = a + (uint32_t)simm; break;
++        case 0x0A: v = (int32_t)a < simm; break;
++        case 0x0B: v = a < (uint32_t)simm; break;
++        case 0x0C: v = a & imm; break;
++        case 0x0D: v = a | imm; break;
++        case 0x0E: v = a ^ imm; break;
++        default:   v = imm << 16; break;
++        }
++        r[rt] = v;
++    }
++    r[0] = 0;
++    return 1;
++}
++
++#ifdef PSX_INTERP_FAST_CHECK
++#include <stdio.h>
++/* Test builds: run the instruction both ways from the same state and compare.
++ * Skipped, and run once by the full path, when either way may reach a device:
++ * a deadline close by, an I-cache miss, an address outside RAM and scratchpad. */
++static int exec_one_fetched(CPUState *cpu, uint32_t pc, uint32_t insn, uint32_t *next_pc_out);
++typedef struct { CPUState cpu; uint64_t cycles; uint32_t batch, limit, rt, val, old, next, seq, age, step; int armed; } FastSnap;
++static void fast_snap(FastSnap *s, const CPUState *cpu) {
++    memset(s, 0, sizeof *s);
++    s->cpu = *cpu; s->cycles = psx_cycle_count; s->batch = g_psx_cyc_batch; s->limit = g_psx_cyc_batch_limit;
++    s->rt = s_ld_pend_rt; s->val = s_ld_pend_val; s->old = s_ld_pend_old; s->next = s_ld_pend_next;
++    s->seq = s_ld_pend_seq; s->age = s_ld_pend_age; s->step = s_ld_step; s->armed = s_ld_pend_armed;
++}
++static void fast_back(const FastSnap *s, CPUState *cpu) {
++    *cpu = s->cpu; psx_cycle_count = s->cycles; g_psx_cyc_batch = s->batch; g_psx_cyc_batch_limit = s->limit;
++    s_ld_pend_rt = s->rt; s_ld_pend_val = s->val; s_ld_pend_old = s->old; s_ld_pend_next = s->next;
++    s_ld_pend_seq = s->seq; s_ld_pend_age = s->age; s_ld_step = s->step; s_ld_pend_armed = s->armed;
++}
++/* The token's fields only mean something while it is armed. */
++static void fast_norm(FastSnap *s) { if (!s->armed) s->rt = s->val = s->old = s->next = s->seq = s->age = 0; }
++static uint64_t s_chk_ok, s_chk_skip, s_chk_bad;
++static int fast_plain_address(const CPUState *cpu, uint32_t insn) {
++    const uint32_t op = op_field(insn);
++    if (op < 0x20u) return 1;
++    const uint32_t a = cpu->gpr[rs_field(insn)] + (uint32_t)simm16_field(insn), p = a & 0x1FFFFFFFu;
++    return a < 0xC0000000u && (p < 0x200000u || (p >= 0x1F800000u && p < 0x1F800400u));
++}
++static int interp_fast_checked(CPUState *cpu, uint32_t pc, uint32_t insn, uint32_t *next_pc) {
++    const uint32_t slot = fetch_word((pc + 4u) & 0x1FFFFFFFu);
++    const unsigned kind = op_field(insn) ? s_fast_op[op_field(insn)] : s_fast_special[funct_field(insn)];
++    const uint64_t lim = INTERP_NEXT_DEADLINE();
++    FastSnap s0, s1, s2;
++    int plain = kind != FC_NO && lim > psx_cycle_count + g_psx_cyc_batch + 60u && !g_event_step_conservative &&
++        g_psx_icache_active > 0 && g_psx_icache_tv[(pc & 0xFFCu) >> 2] == pc && fast_plain_address(cpu, insn) &&
++        (kind != FC_BRANCH || (g_psx_icache_tv[((pc + 4u) & 0xFFCu) >> 2] == pc + 4u &&
++            fast_plain_address(cpu, slot) && op_field(slot) != 0x10u && op_field(slot) != 0x12u &&
++            op_field(slot) != 0x32u && op_field(slot) != 0x3Au));
++    int r = 0;
++    if (plain) {
++        fast_snap(&s0, cpu);
++        r = interp_fast(cpu, pc, insn, 0);
++        if (r) { fast_snap(&s1, cpu); fast_back(&s0, cpu); }
++    }
++    const int allowed = s_fast_allowed;
++    s_fast_allowed = 0;            /* the reference's delay slot takes the full path too */
++    const int t = exec_one_fetched(cpu, pc, insn, next_pc);
++    s_fast_allowed = allowed;
++    if (!r) {
++        if ((++s_chk_skip & 0x3FFFFFu) == 0u)
++            fprintf(stderr, "[fast-check] so-completo=%llu iguais=%llu kind=%u folga=%lld conservador=%d icache=%d\n",
++                    (unsigned long long)s_chk_skip, (unsigned long long)s_chk_ok, kind,
++                    (long long)(lim - psx_cycle_count - g_psx_cyc_batch), g_event_step_conservative, g_psx_icache_active);
++        return t;
++    }
++    fast_snap(&s2, cpu);
++    fast_norm(&s1); fast_norm(&s2);
++    if (t != r - 1 || memcmp(&s1, &s2, sizeof s1)) {
++        if (s_chk_bad++ < 40) {
++            fprintf(stderr, "[fast-check] DIFERENTE pc=%08X insn=%08X slot=%08X r=%d t=%d ciclos %llu/%llu armado %d/%d\n",
++                    pc, insn, slot, r, t, (unsigned long long)s1.cycles, (unsigned long long)s2.cycles, s1.armed, s2.armed);
++            for (size_t k = 0; k < sizeof s1; k += 4)
++                if (memcmp((char *)&s1 + k, (char *)&s2 + k, 4))
++                    fprintf(stderr, "[fast-check]   +%u: %08X != %08X\n", (unsigned)k,
++                            *(uint32_t *)((char *)&s1 + k), *(uint32_t *)((char *)&s2 + k));
++        }
++    } else ++s_chk_ok;
++    if (((s_chk_ok + s_chk_bad) & 0x3FFFFFu) == 0u)
++        fprintf(stderr, "[fast-check] iguais=%llu diferentes=%llu so-completo=%llu\n",
++                (unsigned long long)s_chk_ok, (unsigned long long)s_chk_bad, (unsigned long long)s_chk_skip);
++    return t;
++}
++#endif
++#endif /* INTERP_FAST */
++
+ /* Set while exec_delay_slot runs its instruction. A BREAK there keeps the
+  * fatal exit: EPC and Cause.BD would have to name the branch. */
+ static int s_in_delay_slot = 0;
+@@ -1683,6 +1966,12 @@ static void exec_delay_slot(CPUState *cpu, uint32_t pc) {
+      * Recursively interpret as a single non-branching instruction. */
+     uint32_t ds_phys = pc & 0x1FFFFFFFu;
+     uint32_t insn = fetch_word(ds_phys);
++#if INTERP_FAST
++    if (INTERP_FAST_OK(pc) && interp_fast(cpu, pc, insn, 1)) {
++        g_dirty_ram_insns_run++;
++        return;
++    }
++#endif
+     uint32_t opc = op_field(insn);
+     uint32_t fnt = funct_field(insn);
+     /* Reject branches/jumps in delay slots — undefined on R3000A and our
+@@ -1719,7 +2008,11 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+ static int exec_one_fetched(CPUState *cpu, uint32_t pc, uint32_t insn,
+                             uint32_t *next_pc_out) {
+     BOARD_NATIVE_REQUIRED(cpu, pc);
++#ifdef PSX_QA_STOP_ON_MISS
+     psx_interpreted_instruction_check(pc);
++#else
++    g_psx_interpreted_unchecked++;
++#endif
+     const uint32_t ld_step = ++s_ld_step;
+     const int ld_in_slot = s_ld_in_delay_slot;
+     s_ld_in_delay_slot = 0;
+@@ -1729,7 +2022,7 @@ static int exec_one_fetched(CPUState *cpu, uint32_t pc, uint32_t insn,
+         cpu->gpr[s_ld_pend_rt] == s_ld_pend_val;
+     const uint64_t ld_cookie = dirty_ram_ld_delay_begin(cpu, pc, insn);
+ 
+-    if (g_psx_mod_instruction_hooks) psx_mod_instruction(cpu, pc, insn);
++    if (PSX_MOD_INSTRUCTION_MAYBE(pc)) psx_mod_instruction(cpu, pc, insn);
+     const uint32_t original_instruction = insn;
+     /* [[mod_immediate.sites]]: execute the selected immediate variant. The
+      * guest's bytes (and the guard above) stay the original instruction. */
+@@ -2684,7 +2977,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+      * accessor (psx_cyc_load_* falls back to a plain read when cycles are off). */
+     case 0x20: { /* LB rt, simm(rs) */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         cpu->gpr[rt] = (uint32_t)(int32_t)(int8_t)psx_cyc_load_byte(cpu, addr, rt, 1u << rs);
+         psx_pgxp_load(cpu, insn, addr, cpu->gpr[rt]);
+@@ -2693,7 +2986,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x21: { /* LH */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         if (addr & 1) return interp_exception(cpu, 4, addr, pc);  /* LoadAddressError */
+         cpu->gpr[rt] = ws_clip_edge_load(pc,
+@@ -2704,7 +2997,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x22: { /* LWL */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         uint32_t word = psx_cyc_load_word(cpu, addr & ~3u, rt, 1u << rs);
+         cpu->gpr[rt] = lwl_merge(addr, word, cpu->gpr[rt]);
+@@ -2714,7 +3007,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x23: { /* LW */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         if (addr & 3) return interp_exception(cpu, 4, addr, pc);  /* LoadAddressError */
+         if (psx_ws_is_local_viewport_width_site(pc))
+@@ -2735,7 +3028,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x24: { /* LBU */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         cpu->gpr[rt] = (uint32_t)psx_cyc_load_byte(cpu, addr, rt, 1u << rs);
+         psx_pgxp_load(cpu, insn, addr, cpu->gpr[rt]);
+@@ -2744,7 +3037,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x25: { /* LHU */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         if (addr & 1) return interp_exception(cpu, 4, addr, pc);  /* LoadAddressError */
+         cpu->gpr[rt] = ws_clip_edge_load(pc,
+@@ -2755,7 +3048,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x26: { /* LWR */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         uint32_t word = psx_cyc_load_word(cpu, addr & ~3u, rt, 1u << rs);
+         cpu->gpr[rt] = lwr_merge(addr, word, cpu->gpr[rt]);
+@@ -2765,7 +3058,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x28: { /* SB */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         g_debug_last_store_pc = pc;
+         cpu->write_byte(addr, (uint8_t)cpu->gpr[rt]);
+@@ -2774,7 +3067,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x29: { /* SH */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         if (addr & 1) return interp_exception(cpu, 5, addr, pc);  /* StoreAddressError */
+         uint16_t val  = (uint16_t)cpu->gpr[rt];
+@@ -2792,7 +3085,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x2A: { /* SWL */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         g_debug_last_store_pc = pc;
+         interp_swl(cpu, addr, cpu->gpr[rt]);
+@@ -2801,7 +3094,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x2B: { /* SW */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         if (addr & 3) return interp_exception(cpu, 5, addr, pc);  /* StoreAddressError */
+         g_debug_last_store_pc = pc;
+@@ -2811,7 +3104,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x2E: { /* SWR */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+         g_debug_last_store_pc = pc;
+         interp_swr(cpu, addr, cpu->gpr[rt]);
+@@ -2820,7 +3113,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x32: { /* LWC2 — §1+DO_LDS charged by exec_one's top step (mask 0) */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+ #ifdef PSX_ENABLE_BLOCK_CYCLES
+         psx_gte_stall(cpu);   /* COP2 reg write stalls to GTE completion */
+@@ -2834,7 +3127,7 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+     }
+     case 0x3A: { /* SWC2 */
+         uint32_t addr = cpu->gpr[rs] + (uint32_t)simm;
+-        if (g_psx_mod_instruction_hooks)
++        if (PSX_MOD_INSTRUCTION_MAYBE(pc))
+             addr = psx_mod_memory_address(cpu, pc, original_instruction, addr);
+ #ifdef PSX_ENABLE_BLOCK_CYCLES
+         psx_gte_stall(cpu);   /* COP2 reg read stalls to GTE completion */
+@@ -3775,6 +4068,9 @@ static int dirty_ram_dispatch_inner(CPUState* cpu, uint32_t addr, uint32_t stop_
+             }
+         }
+     }
++#if INTERP_FAST
++    interp_fast_refresh();
++#endif
+     for (int i = 0; i < MAX_INSNS_PER_DISPATCH; i++) {
+         uint32_t next_pc = 0;
+ #ifndef PSX_NO_DEBUG_TOOLS
+@@ -3804,7 +4100,35 @@ static int dirty_ram_dispatch_inner(CPUState* cpu, uint32_t addr, uint32_t stop_
+         uint32_t before_s3 = cpu->gpr[19];
+ #endif
+         cosim_exec_one_begin();
+-        int transferred = exec_one_fetched(cpu, pc, insn, &next_pc);
++        int transferred;
++#if INTERP_FAST && defined(PSX_INTERP_FAST_CHECK)
++        if (INTERP_FAST_OK(pc)) transferred = interp_fast_checked(cpu, pc, insn, &next_pc);
++        else transferred = exec_one_fetched(cpu, pc, insn, &next_pc);
++#elif INTERP_FAST
++        const int fast = INTERP_FAST_OK(pc) ? interp_fast(cpu, pc, insn, 0) : 0;
++        if (fast == 1) {
++            next_pc = pc + 4u;
++            /* Still inside this dirty page, away from every stop condition of
++             * the straight-line tail below: nothing there can apply. */
++            if (current_page_dirty && !clean_game_text_miss && next_pc != stop_addr &&
++                (next_pc & 0xFFFu) != 0u &&
++                (next_pc & 0x1FFFFFFFu) >= DIRTY_RAM_KERNEL_WINDOW_END) {
++                g_dirty_ram_insns_run++;
++                insns_executed++;
++                pc = next_pc;
++                continue;
++            }
++            transferred = 0;
++        } else if (fast == 2) {
++            next_pc = pc + 4u;
++            transferred = 1;
++            interp_fast_refresh();
++        } else {
++            transferred = exec_one_fetched(cpu, pc, insn, &next_pc);
++        }
++#else
++        transferred = exec_one_fetched(cpu, pc, insn, &next_pc);
++#endif
+ #ifndef PSX_NO_DEBUG_TOOLS
+         /* Armed iff the window is NON-EMPTY, same as the callret ring: a `lo`
+          * test made address 0 a silent off switch, so lo=0 with a real hi
+diff --git a/runtime/src/execution_counts.c b/runtime/src/execution_counts.c
+index d9e09136..59b65af8 100644
+--- a/runtime/src/execution_counts.c
++++ b/runtime/src/execution_counts.c
+@@ -6,6 +6,11 @@
+ static _Atomic(uint64_t) native_instructions;
+ static _Atomic(uint64_t) interpreted_instructions;
+ static _Atomic(uint64_t) coverage_misses;
++/* Instructions the RAM interpreter ran without asking for the QA check. Only its
++ * own thread adds, so no atomic: with a game that is interpreted whole, two
++ * atomic adds and a walk of the mod writes per instruction were most of the cost.
++ * They all count as misses, those of a mod's code included. */
++uint64_t g_psx_interpreted_unchecked = 0;
+ 
+ void psx_native_instruction_count_add(uint32_t count) {
+     atomic_fetch_add_explicit(&native_instructions, count, memory_order_relaxed);
+@@ -26,6 +31,8 @@ void psx_interpreted_instruction_check(uint32_t pc) {
+ void psx_execution_counts(uint64_t *native_count, uint64_t *interpreted,
+                           uint64_t *missed) {
+     if (native_count) *native_count = atomic_load_explicit(&native_instructions, memory_order_relaxed);
+-    if (interpreted) *interpreted = atomic_load_explicit(&interpreted_instructions, memory_order_relaxed);
+-    if (missed) *missed = atomic_load_explicit(&coverage_misses, memory_order_relaxed);
++    if (interpreted) *interpreted = g_psx_interpreted_unchecked +
++        atomic_load_explicit(&interpreted_instructions, memory_order_relaxed);
++    if (missed) *missed = g_psx_interpreted_unchecked +
++        atomic_load_explicit(&coverage_misses, memory_order_relaxed);
+ }
+diff --git a/runtime/src/frame_pacing.c b/runtime/src/frame_pacing.c
+index a8b50ba1..ed679696 100644
+--- a/runtime/src/frame_pacing.c
++++ b/runtime/src/frame_pacing.c
+@@ -187,7 +187,7 @@ void frame_pacer_nudge(FramePacer *p, int64_t ns) {
+     p->next_deadline = (uint64_t)((int64_t)p->next_deadline + (int64_t)ticks);
+ }
+ 
+-void frame_pacer_wait(FramePacer *p, double period_ms) {
++static void frame_pacer_wait_inner(FramePacer *p, double period_ms) {
+     uint64_t freq = SDL_GetPerformanceFrequency();
+     uint64_t period = (uint64_t)((double)freq * (period_ms / 1000.0));
+     uint64_t now = SDL_GetPerformanceCounter();
+@@ -242,6 +242,58 @@ void frame_pacer_wait(FramePacer *p, double period_ms) {
+     }
+ #endif
+ }
++#if defined(__ANDROID__)
++/* Android's performance hint API (libandroid, API 33): tell the scheduler how
++ * long each frame's work took against the time it has. Without it the governor
++ * sees an 85% busy core and leaves the clock where it is while frames are late.
++ * Looked up at run time: older versions simply do not have it. */
++#include <dlfcn.h>
++#include <stdint.h>
++#include <sys/types.h>
++#include <unistd.h>
++static void perf_hint_work(uint64_t work_ns, uint64_t target_ns) {
++    static int tried;
++    static void *session;
++    static uint64_t session_target;
++    static int (*report)(void *, int64_t);
++    static int (*update)(void *, int64_t);
++    if (!tried) {
++        tried = 1;
++        void *lib = dlopen("libandroid.so", RTLD_NOW);
++        void *(*manager)(void) = lib ? (void *(*)(void))dlsym(lib, "APerformanceHint_getManager") : 0;
++        void *(*create)(void *, const int32_t *, size_t, int64_t) = lib ?
++            (void *(*)(void *, const int32_t *, size_t, int64_t))dlsym(lib, "APerformanceHint_createSession") : 0;
++        report = lib ? (int (*)(void *, int64_t))dlsym(lib, "APerformanceHint_reportActualWorkDuration") : 0;
++        update = lib ? (int (*)(void *, int64_t))dlsym(lib, "APerformanceHint_updateTargetWorkDuration") : 0;
++        void *m = manager && create && report && update ? manager() : 0;
++        const int32_t tid = (int32_t)gettid();
++        if (m) session = create(m, &tid, 1, (int64_t)target_ns);
++        session_target = target_ns;
++    }
++    if (!session || !work_ns) return;
++    if (session_target != target_ns) { update(session, (int64_t)target_ns); session_target = target_ns; }
++    report(session, (int64_t)work_ns);
++}
++#endif
++
++void frame_pacer_wait(FramePacer *p, double period_ms) {
++#if defined(__ANDROID__)
++    /* Work = from the end of the last wait to here. The target leaves a quarter
++     * of the frame free, for the audio thread and for a heavier frame. */
++    static uint64_t work_start;
++    const uint64_t hint_now = SDL_GetPerformanceCounter(), hint_freq = SDL_GetPerformanceFrequency();
++    if (work_start && hint_freq && period_ms > 1.0 && hint_now > work_start) {
++        const double ns = (double)(hint_now - work_start) * 1e9 / (double)hint_freq;
++        if (ns < 250e6) perf_hint_work((uint64_t)ns, (uint64_t)(period_ms * 0.75e6));
++    }
++    frame_pacer_wait_inner(p, period_ms);
++    work_start = SDL_GetPerformanceCounter();
++}
++#else
++    frame_pacer_wait_inner(p, period_ms);
++}
++#endif
++
+ void frame_pacer_wait_until(uint64_t deadline, double period_ms) {
+     const uint64_t freq = SDL_GetPerformanceFrequency();
+     const uint64_t period = (uint64_t)((double)freq * (period_ms / 1000.0));
+diff --git a/runtime/src/gl_postfx.inc b/runtime/src/gl_postfx.inc
+index 1e652462..234bd0d5 100644
+--- a/runtime/src/gl_postfx.inc
++++ b/runtime/src/gl_postfx.inc
+@@ -748,7 +748,16 @@ int gl_renderer_post_shader_debug(char *out, int cap) {
+     SDL_LockSpinlock(&s_pfx_live_lock);
+     count = s_pfx_nlive; memcpy(live,s_pfx_live,sizeof live);
+     SDL_UnlockSpinlock(&s_pfx_live_lock);
+-    return pfx_debug_json(out,cap,s_pfx_user_path,s_pfx_user_status,live,count);
++    int n = pfx_debug_json(out,cap,s_pfx_user_path,s_pfx_user_status,live,count);
++    if (!n) return 0;
++    /* Mask diagnostics: classification on, presented surface noted, mask built,
++     * draws marked lit (3D / additive / title-tagged) since the last read. */
++    const size_t used = strlen(out);
++    const int k = snprintf(out + used, (size_t)cap - used,
++        ",\"mask\":{\"classify\":%d,\"src_valid\":%d,\"src_rb\":%u,\"ok\":%d,\"lit_draws\":%u,\"lit_tagged\":%u}",
++        s_bcls_on, s_mask_src_valid, (unsigned)s_mask_src_rb, s_mask_ok, s_bcls_set_draws, s_bcls_tag_draws);
++    s_bcls_set_draws = s_bcls_tag_draws = 0;
++    return k > 0 && used + (size_t)k < (size_t)cap;
+ }
+ 
+ int gl_renderer_post_shader_loaded(void) {
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index dd9c794f..f6808803 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -306,6 +306,8 @@ void gpu_ws_set_auto_ui_squash(int on) {
+     ws_auto_ui_transform_count = 0;
+ }
+ static int ws_clear_reveal = 0;
++static uint32_t ws_idle_vblanks = 0;   /* vblanks since the last primitive */
++static int ws_idle_cleared = 0;
+ static int g_mmx6_void_sides = 0;
+ static uint32_t g_mmx6_void_generation = 1;
+ void gpu_ws_set_clear_reveal(int on) { ws_clear_reveal = on ? 1 : 0; }
+@@ -2581,6 +2583,22 @@ void psx_ws_set_backdrop_sites(const uint32_t* pcs, int n) {
+         ws_backdrop_sites[ws_backdrop_site_n++] = pcs[i] & 0x1FFFFFFFu;
+ }
+ 
++/* Does the interpreter have any widescreen site to look for? Zero for a title
++ * with no [widescreen.*] site list and no pattern scan: its plain instructions
++ * can then skip every per-PC lookup (interp_fast in dirty_ram_interp.c). */
++int psx_ws_interp_has_sites(void) {
++    return (ws_local_width_count | ws_explicit_bias_n | ws_explicit_slti_n |
++            ws_explicit_range_n | ws_explicit_slti_lower_n | ws_explicit_negsub_n |
++            ws_explicit_vxrange_n | ws_explicit_depth_n | ws_explicit_plane_nx_n |
++            ws_explicit_xclip_load_n | ws_explicit_bltz_n | ws_explicit_bgez_n |
++            ws_explicit_branch_keep_n | ws_explicit_clip_edge_x_load_n |
++            ws_explicit_screen_x_n | ws_explicit_bias_lower_n | ws_masked_reject_n |
++            ws_nclip_zero_site_count | ws_packed_x_n | ws_cull_keep_n |
++            g_psx_ws_sxy_cull_n | ws_cull_scale_n | ws_angle_n | ws_aspect_cone_n |
++            ws_signed_bound_count | ws_auto_cull_on_cfg | ws_auto_backdrop_on_cfg |
++            ws_backdrop_site_n) != 0;
++}
++
+ int psx_ws_is_backdrop_site(uint32_t pc) {
+     if (!ws_backdrop_site_n) return 0;
+     pc &= 0x1FFFFFFFu;
+@@ -3690,6 +3708,22 @@ void gpu_ws_tag_world_primitive(uint32_t primitive, int is_world) {
+     }
+ #endif
+ }
++void gpu_tag_smooth_primitive(uint32_t primitive) {
++    WsPrimitiveRole* tag = ws_role_write(ws_primitive_roles, primitive,
++                                        (uint32_t)s_frame_count);
++    if (tag) tag->smooth = 1;
++}
++void gpu_tag_lit_primitive(uint32_t primitive) {
++    WsPrimitiveRole* tag = ws_role_write(ws_primitive_roles, primitive,
++                                        (uint32_t)s_frame_count);
++    if (tag) tag->lit = 1;
++}
++/* Bit 0: smooth 2D art, bit 1: lit scenery (gr_set_prim_smooth flags). */
++static int ws_tagged_smooth_primitive(void) {
++    const WsPrimitiveRole* tag = ws_role_read(ws_primitive_roles,
++        gp0_cmd_source_addr, (uint32_t)s_frame_count);
++    return tag ? (tag->smooth ? 1 : 0) | (tag->lit ? 2 : 0) : 0;
++}
+ static int ws_tagged_world_primitive(void) {
+     const WsPrimitiveRole* tag = ws_role_read(ws_primitive_roles,
+         gp0_cmd_source_addr, (uint32_t)s_frame_count);
+@@ -3941,11 +3975,15 @@ static int ws_nw_backdrop = 0;
+ void gpu_ws_set_nw_backdrop(int on) { ws_nw_backdrop = on ? 1 : 0; }
+ void gpu_ws_set_nw_flat_backdrop(int on) { ws_nw_flat_backdrop = on ? 1 : 0; }
+ int gpu_ws_nw_flat_backdrop_enabled(void) { return ws_nw_flat_backdrop; }
++static int32_t draw_offset_x, draw_offset_y;   /* GP0(E5h); tentative, defined below */
+ static int ws_nw_backdrop_stretch_quad(int32_t *vx, const int32_t *vy) {
+     if (!ws_nw_backdrop || !ws_native_wide_active() || ws_nw_explicit_hud_delta(NULL)) return 0;
+     int32_t extra = ws_nw_extra();
+     if (extra <= 0) return 0;
+-    int32_t X = ws_disp_x();
++    /* The vertices are pre-draw-offset; the display frame is in VRAM space.
++     * Compare in the command's own coordinates by moving the frame instead, so
++     * titles that draw about a centred origin (offset = W/2) match too. */
++    int32_t X = ws_disp_x() - draw_offset_x;
+     int32_t W = ws_disp_w();
+     const int32_t EDGE = 24;                 /* slack for "touches the frame edge" */
+     int32_t minx = vx[0], maxx = vx[0], miny = vy[0], maxy = vy[0];
+@@ -4813,6 +4851,13 @@ void gpu_vblank_flush_present(void) {
+ 
+ void gpu_vblank_tick(void) {
+     lcf ^= 1;
++    /* A still with no primitives (a loading picture) would keep the game's last
++     * clear colour in the synthetic side margins. After 4 idle vblanks, clear
++     * them to black once. */
++    if (++ws_idle_vblanks >= 4 && !ws_idle_cleared && ws_native_wide_active()) {
++        ws_clear_all_reveal_margins();
++        ws_idle_cleared = 1;
++    }
+     gpu_timeline_note(GTL_VBLANK, lcf, 0);
+     /* GPUSTAT.13 (interlace FIELD): on real hardware this alternates per
+      * field while GP1(08h) vertical interlace is on, in antiphase with the
+@@ -8079,6 +8124,7 @@ static void gp0_execute_command(void) {
+     uint8_t opcode = (gp0_cmd_buf[0] >> 24) & 0xFF;
+     gp0_opcode_count[opcode]++;
+     gp0_ring_record(gp0_cmd_buf, gp0_words_needed);
++    if (opcode >= 0x20 && opcode <= 0x7F) { ws_idle_vblanks = 0; ws_idle_cleared = 0; }
+     extern void ws_bg_phase_note(uint32_t op);
+     ws_bg_phase_note(opcode);   /* native-wide 2D-backdrop stretch: background-phase latch */
+     if (ws_view_camera_addr || ws_view_manual || g_bg2d_host_size) {
+@@ -8118,6 +8164,16 @@ static void gp0_execute_command(void) {
+         ws_note_overhang(opcode);   /* 2D-only-scene classifier world signal */
+         ws_note_backdrop(opcode);   /* ...and its finite-backdrop veto */
+     }
++    if (opcode >= 0x20 && opcode <= 0x7F) {
++        /* Title-tagged smooth 2D art / lit scenery: tell the renderer only on
++         * changes. Independent of widescreen (the tags are per packet). */
++        static int s_prim_smooth_sent;
++        const int smooth = ws_tagged_smooth_primitive();
++        if (smooth != s_prim_smooth_sent) {
++            s_prim_smooth_sent = smooth;
++            gr_set_prim_smooth(smooth);
++        }
++    }
+ 
+     /* Categorize for diagnostics */
+     if (opcode <= 0x01) gp0_nop_count++;
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index 19822020..9f9afad7 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -119,6 +119,11 @@
+ #else
+ #include <SDL_opengl.h>
+ #endif
++#if defined(__ANDROID__)
++/* OpenGL ES (libGLESv3): float depth clear only. */
++extern void glClearDepthf(GLfloat depth);
++#define glClearDepth(d) glClearDepthf((GLfloat)(d))
++#endif
+ #include <limits.h>
+ #include <math.h>
+ #include <stddef.h>
+@@ -411,7 +416,10 @@ static int load_modern_gl(void) {
+     LOAD(p_glBindBuffer, "glBindBuffer");        LOAD(p_glBufferData, "glBufferData");
+     LOAD(p_glVertexAttribPointer, "glVertexAttribPointer");
+     LOAD(p_glEnableVertexAttribArray, "glEnableVertexAttribArray");
+-    LOAD(p_glBindFragDataLocationIndexed, "glBindFragDataLocationIndexed");
++    p_glBindFragDataLocationIndexed = (void *)SDL_GL_GetProcAddress("glBindFragDataLocationIndexed");
++    if (!p_glBindFragDataLocationIndexed)   /* ES: GL_EXT_blend_func_extended */
++        p_glBindFragDataLocationIndexed = (void *)SDL_GL_GetProcAddress("glBindFragDataLocationIndexedEXT");
++    if (!p_glBindFragDataLocationIndexed) ok = 0;
+     LOAD(p_glGenFramebuffers, "glGenFramebuffers"); LOAD(p_glBindFramebuffer, "glBindFramebuffer");
+     LOAD(p_glDeleteFramebuffers, "glDeleteFramebuffers");
+     LOAD(p_glFramebufferTexture2D, "glFramebufferTexture2D");
+@@ -448,6 +456,64 @@ static int load_modern_gl(void) {
+     return ok;
+ }
+ 
++/* OpenGL ES context (see gl_es_source). */
++static int s_gl_es = 0;
++/* glReadPixels with the desktop formats this renderer reads. OpenGL ES only
++ * guarantees RGBA/UNSIGNED_BYTE (normalized) and RGBA_INTEGER/UNSIGNED_INT
++ * (integer) reads, so ES reads those and repacks into the caller's layout
++ * (its PACK_ROW_LENGTH and PACK_ALIGNMENT). */
++static void gl_read_px(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *out) {
++    const int rgb = format == GL_RGB && type == GL_UNSIGNED_BYTE;
++    const int r16 = format == 0x8D94 /* RED_INTEGER */ && type == GL_UNSIGNED_SHORT;
++    if (!s_gl_es || (!rgb && !r16) || w <= 0 || h <= 0 || !out) {
++        glReadPixels(x, y, w, h, format, type, out);
++        return;
++    }
++    GLint row_len = 0, align = 4;
++    glGetIntegerv(0x0D02 /* PACK_ROW_LENGTH */, &row_len);
++    glGetIntegerv(GL_PACK_ALIGNMENT, &align);
++    const size_t px = rgb ? 3u : 2u;
++    size_t stride = (size_t)(row_len > 0 ? row_len : w) * px;
++    if (align > 1) stride = (stride + (size_t)align - 1u) / (size_t)align * (size_t)align;
++    /* The one other format ES allows is the implementation's own for the bound
++     * framebuffer. For R16UI that is often RED_INTEGER/UNSIGNED_SHORT: an eighth
++     * of the data of the guaranteed format, and no repacking. */
++    if (r16) {
++        GLint own_format = 0, own_type = 0;
++        glGetIntegerv(0x8B9B /* IMPLEMENTATION_COLOR_READ_FORMAT */, &own_format);
++        glGetIntegerv(0x8B9A /* IMPLEMENTATION_COLOR_READ_TYPE */, &own_type);
++        if ((GLenum)own_format == format && (GLenum)own_type == type) {
++            glReadPixels(x, y, w, h, format, type, out);
++            return;
++        }
++    }
++    glPixelStorei(0x0D02, 0);
++    glPixelStorei(GL_PACK_ALIGNMENT, 4);
++    uint8_t *o = (uint8_t *)out;
++    if (rgb) {
++        uint8_t *t = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
++        if (t) {
++            glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, t);
++            for (GLsizei j = 0; j < h; ++j)
++                for (GLsizei i = 0; i < w; ++i)
++                    memcpy(o + (size_t)j * stride + (size_t)i * 3u, t + ((size_t)j * (size_t)w + (size_t)i) * 4u, 3);
++            free(t);
++        }
++    } else {
++        uint32_t *t = (uint32_t *)malloc((size_t)w * (size_t)h * 16u);
++        if (t) {
++            glReadPixels(x, y, w, h, 0x8D99 /* RGBA_INTEGER */, GL_UNSIGNED_INT, t);
++            for (GLsizei j = 0; j < h; ++j) {
++                uint16_t *row = (uint16_t *)(o + (size_t)j * stride);
++                for (GLsizei i = 0; i < w; ++i) row[i] = (uint16_t)t[((size_t)j * (size_t)w + (size_t)i) * 4u];
++            }
++            free(t);
++        }
++    }
++    glPixelStorei(0x0D02, row_len);
++    glPixelStorei(GL_PACK_ALIGNMENT, align);
++}
++
+ /* ---- state ------------------------------------------------------------- */
+ static SDL_Window   *s_win = NULL;
+ static SDL_GLContext s_ctx = NULL;
+@@ -524,7 +590,7 @@ enum {
+     RTH_WIDE_RECOVERY, RTH_INTERP_SUSPENDED, RTH_PRESENT_VRAM,
+     RTH_PRESENT_WIDE, RTH_STATE, RTH_PEEK, RTH_RING_CAPTURE, RTH_DYN_STEP,
+     RTH_FRAME, RTH_FG_SRC, RTH_DEPTH, RTH_HD_NOTE, RTH_DITHER, RTH_WIDE_FEEDBACK,
+-    RTH_PRESENTATION_CAPTURE, RTH_VRAM_SYNC_COPY
++    RTH_PRESENTATION_CAPTURE, RTH_VRAM_SYNC_COPY, RTH_SMOOTH
+ };
+ /* GP0(A0) whose payload gpu.c is still streaming into its array (the
+  * facade's vram_upload_open, emulation thread), tracked whatever the HD
+@@ -994,6 +1060,9 @@ static void c5_to_float(uint16_t c, float *r, float *g, float *b) {
+  * gpu_textured_triangle. */
+ static int s_dither_mode = 1, s_dither_bit = 0;
+ static int s_prim_shaded = 0, s_prim_rect = 0;
++/* gr_set_prim_smooth: title-tagged 2D art samples with xBR (filter 3). */
++static int s_prim_smooth = 0;
++static int s_prim_lit = 0;      /* title-tagged lit scenery (post-effect mask), see set_prim_smooth */
+ /* Added to a geometry vertex's a_col.a (as 2*131072) for an eligible prim. */
+ #define GPU_GEO_DITHER_CODE 262144.0f
+ static float geo_dither_code(void) {
+@@ -1476,6 +1545,7 @@ static uint64_t    s_pres_seq = 0;
+ 
+ static float s_bloom = 0.0f;           /* [video] bloom strength (gl_postfx.inc) */
+ static int   s_bcls_on = 0;            /* draws keep the "may glow" mask (a chain reads it) */
++static unsigned s_bcls_set_draws = 0, s_bcls_tag_draws = 0;   /* post_shader diagnostics */
+ static int  postfx_active(void);
+ static void postfx_present(int fresh, int with_aa, int lx, int ly, int lw, int lh);
+ static void local_pair_present_shared(int *lx, int *ly, int *lw, int *lh);
+@@ -1521,7 +1591,7 @@ static void pres_record(int path, int dx, int dy, int w, int h,
+     if (probe_pixels && lw > 0 && lh > 0) {
+         glReadBuffer(s_pt_on ? PSXGL_COLOR_ATTACHMENT0 : GL_BACK);
+         glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-        glReadPixels(lx + lw / 2, ly + lh / 2, 1, 1, GL_RGB, GL_UNSIGNED_BYTE, px);
++        gl_read_px(lx + lw / 2, ly + lh / 2, 1, 1, GL_RGB, GL_UNSIGNED_BYTE, px);
+         glPixelStorei(GL_PACK_ALIGNMENT, 4);
+     }
+     e->px_r = px[0]; e->px_g = px[1]; e->px_b = px[2];
+@@ -1532,7 +1602,7 @@ static void pres_record(int path, int dx, int dy, int w, int h,
+     if (probe_pixels && (path == GL_PRES_VRAM) && w > 0 && h > 0 && s_hr_fbo) {
+         p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_hr_fbo);
+         glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-        glReadPixels((dx + w / 2) * s_hr_scale, (dy + h / 2) * s_hr_scale,
++        gl_read_px((dx + w / 2) * s_hr_scale, (dy + h / 2) * s_hr_scale,
+                      1, 1, GL_RGB, GL_UNSIGNED_BYTE, sp);
+         glPixelStorei(GL_PACK_ALIGNMENT, 4);
+         p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+@@ -1898,12 +1968,12 @@ static const char *GEO_FS =
+     "#version 330\n"
+     "noperspective in vec4 v_col; smooth in vec3 v_col_p; flat in int v_cp; out vec4 frag;\n"
+     "noperspective in float v_b3d;\n"
+-    "uniform int u_bcls;   /* bloom source pass (gl_postfx.inc): 0 off, 2 clear, 1 mark */\n"
++    "uniform int u_bcls;   /* bloom source pass (gl_postfx.inc): 0 off, 2 clear, 1 mark, 3 mark all */\n"
+     "uniform int u_badd;   /* this batch blends additively */\n"
+     "noperspective in vec2 v_npos; flat in int v_dith;\n"
+     PSX_DITHER_GLSL
+     "void main(){\n"
+-    "  if (u_bcls != 0) { if (u_bcls == 1 && !(v_b3d > 0.999 || u_badd != 0)) discard; frag = vec4(0.0); return; }\n"
++    "  if (u_bcls != 0) { if (u_bcls == 1 && !(v_b3d > 0.999 || u_badd != 0)) discard; frag = vec4(0.0); return; }\n"   /* 3: title-tagged lit batch, all marked */
+     "  frag = v_cp != 0 ? vec4(v_col_p, v_col.a) : v_col;\n"
+     "  frag.rgb = psx_dither(frag.rgb, v_npos, v_dith); }\n";
+ 
+@@ -1997,7 +2067,7 @@ static const char *TEX_FS =
+     PSX_DITHER_GLSL
+     "out vec4 frag; out vec4 blend_factor;\n"
+     "noperspective in float v_b3d;\n"
+-    "uniform int u_bcls;      /* bloom source pass (gl_postfx.inc): 0 off, 2 clear, 1 mark */\n"
++    "uniform int u_bcls;      /* bloom source pass (gl_postfx.inc): 0 off, 2 clear, 1 mark, 3 mark all */\n"
+     "flat in ivec2 v_tpage;   /* texture page base, VRAM px */\n"
+     "flat in ivec2 v_clut;    /* CLUT base, VRAM px */\n"
+     "flat in int v_depth;     /* 0=4bit 1=8bit 2=15bit */\n"
+@@ -2362,9 +2432,47 @@ static const char *STENCIL_FS =
+     "void main(){ vec4 c=texelFetch(u_src,ivec2(gl_FragCoord.xy)-u_off,0);\n"
+     "  if(c.a<0.5) discard; frag=vec4(0.0); }\n";
+ 
++/* OpenGL ES 3.2 (Android, or PSX_GL_ES=1 on a desktop driver that offers ES
++ * contexts): the shaders are written for GLSL 330. Their "#version 330" line
++ * becomes "#version 320 es" plus the two extensions the renderer relies on
++ * (noperspective varyings, dual-source blending) and highp defaults. */
++int gl_renderer_es_requested(void) {
++#if defined(__ANDROID__)
++    return 1;
++#else
++    const char *e = getenv("PSX_GL_ES");
++    return e && *e && *e != '0';
++#endif
++}
++static const char *gl_es_source(GLenum type, const char *src, char **owned) {
++    *owned = NULL;
++    if (!s_gl_es || strncmp(src, "#version 330", 12) != 0) return src;
++    const char *body = strchr(src, '\n');
++    body = body ? body + 1 : src + strlen(src);
++    static const char head_vs[] =
++        "#version 320 es\n"
++        "#extension GL_NV_shader_noperspective_interpolation : enable\n"
++        "precision highp float; precision highp int;\n";
++    static const char head_fs[] =
++        "#version 320 es\n"
++        "#extension GL_NV_shader_noperspective_interpolation : enable\n"
++        "#extension GL_EXT_blend_func_extended : enable\n"
++        "precision highp float; precision highp int; precision highp sampler2D;\n"
++        "precision highp usampler2D; precision highp isampler2D;\n";
++    const char *head = type == PSXGL_VERTEX_SHADER ? head_vs : head_fs;
++    const size_t hn = strlen(head), bn = strlen(body);
++    char *out = (char *)malloc(hn + bn + 1);
++    if (!out) return src;
++    memcpy(out, head, hn); memcpy(out + hn, body, bn + 1);
++    *owned = out;
++    return out;
++}
+ static GLuint compile_shader(GLenum type, const char *src) {
+     GLuint s = p_glCreateShader(type);
++    char *es_owned;
++    src = gl_es_source(type, src, &es_owned);
+     p_glShaderSource(s, 1, &src, NULL);
++    free(es_owned);
+     p_glCompileShader(s);
+     GLint ok = 0; p_glGetShaderiv(s, PSXGL_COMPILE_STATUS, &ok);
+     if (!ok) { char log[1024]; log[0]=0; p_glGetShaderInfoLog(s, sizeof log, NULL, log);
+@@ -2372,6 +2480,38 @@ static GLuint compile_shader(GLenum type, const char *src) {
+         p_glDeleteShader(s); return 0; }
+     return s;
+ }
++/* BGRA pixel transfers: desktop GL takes GL_BGRA directly; OpenGL ES only
++ * guarantees RGBA, so ES swaps red and blue on the CPU. */
++static void gl_swap_rb(uint32_t *px, int w, int h, int pitch_px) {
++    for (int y = 0; y < h; ++y) {
++        uint32_t *row = px + (size_t)y * (size_t)pitch_px;
++        for (int x = 0; x < w; ++x) {
++            const uint32_t v = row[x];
++            row[x] = (v & 0xFF00FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16);
++        }
++    }
++}
++static void gl_read_bgra(int x, int y, int w, int h, void *out, int pitch_px) {
++    if (!s_gl_es) { glReadPixels(x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, out); return; }
++    glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
++    gl_swap_rb((uint32_t *)out, w, h, pitch_px > 0 ? pitch_px : w);
++}
++/* full: glTexImage2D (internal RGBA8), else glTexSubImage2D at 0,0. */
++static void gl_upload_bgra(int full, int w, int h, const void *pixels) {
++    if (!s_gl_es || !pixels) {
++        if (full) glTexImage2D(GL_TEXTURE_2D, 0, s_gl_es ? GL_RGBA8 : GL_RGBA, w, h, 0,
++                               s_gl_es ? GL_RGBA : GL_BGRA, GL_UNSIGNED_BYTE, pixels);
++        else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
++        return;
++    }
++    uint32_t *tmp = (uint32_t *)malloc((size_t)w * (size_t)h * 4u);
++    if (!tmp) return;
++    memcpy(tmp, pixels, (size_t)w * (size_t)h * 4u);
++    gl_swap_rb(tmp, w, h, w);
++    if (full) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
++    else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
++    free(tmp);
++}
+ static GLuint build_program_ex(const char *vs, const char *fs, int dual_source) {
+     GLuint v = compile_shader(PSXGL_VERTEX_SHADER, vs), f = compile_shader(PSXGL_FRAGMENT_SHADER, fs);
+     if (!v || !f) return 0;
+@@ -3319,7 +3459,7 @@ static void ensure_cpu(void) {
+     int rw = s_cpu_dirty.set ? s_cpu_dirty.x1 - rx + 1 : VRAM_W;
+     int rh = s_cpu_dirty.set ? s_cpu_dirty.y1 - ry + 1 : VRAM_H;
+     glPixelStorei(PSXGL_PACK_ROW_LENGTH, VRAM_W);
+-    glReadPixels(rx, ry, rw, rh, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT,
++    gl_read_px(rx, ry, rw, rh, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT,
+                  s_vram + (size_t)ry * VRAM_W + rx);
+     glPixelStorei(PSXGL_PACK_ROW_LENGTH, 0);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+@@ -3846,7 +3986,7 @@ static void bcls_begin(int tex, int additive) {
+ }
+ /* pass 2: clear bit 1 under every covered pixel; pass 1: set it on sources. */
+ static void bcls_pass(int tex, int pass) {
+-    glStencilFunc(GL_ALWAYS, pass == 1 ? 0x02 : 0x00, 0xFF);
++    glStencilFunc(GL_ALWAYS, pass != 2 ? 0x02 : 0x00, 0xFF);
+     p_glUniform1i(tex ? s_tex_uBcls : s_geo_uBcls, pass);
+ }
+ /* Back to an untextured draw's state: its blend and mask-bit stencil. */
+@@ -3858,7 +3998,8 @@ static void bcls_end_geo(int semi, int mask, int check) {
+     mask_stencil_ex(mask, check);
+ }
+ /* Which marking passes a draw needs. b3d: 1 = every primitive of the batch
+- * is a 3D source, 0 = none is, -1 = not known. An opaque batch that is all
++ * is a 3D source, 2 = every one is title-tagged lit scenery (marked whole,
++ * mark pass 3), 0 = none is, -1 = not known. An opaque batch that is all
+  * 3D only sets (one pass); one with no 3D (and so no additive texels) only
+  * clears (one pass); a semi-transparent one never clears, it only sets its
+  * additive or 3D fragments (one pass). Only a batch of unknown make needs
+@@ -3866,7 +4007,7 @@ static void bcls_end_geo(int semi, int mask, int check) {
+ enum { BCLS_CLEAR = 1, BCLS_SET = 2 };
+ static int bcls_passes(int semi, int b3d) {
+     if (semi >= 0) return BCLS_SET;
+-    if (b3d == 1) return BCLS_SET;
++    if (b3d >= 1) { ++s_bcls_set_draws; if (b3d == 2) ++s_bcls_tag_draws; return BCLS_SET; }
+     if (b3d == 0) return BCLS_CLEAR;
+     return BCLS_CLEAR | BCLS_SET;
+ }
+@@ -3889,7 +4030,7 @@ static int bcls_passes(int semi, int b3d) {
+             const int bcls_p_ = bcls_passes((semi), (b3d));                   \
+             bcls_begin(0, (semi) == 1 || (semi) == 3);                        \
+             if (bcls_p_ & BCLS_CLEAR) { bcls_pass(0, 2); DRAW; }              \
+-            if (bcls_p_ & BCLS_SET)   { bcls_pass(0, 1); DRAW; }              \
++            if (bcls_p_ & BCLS_SET)   { bcls_pass(0, (b3d) == 2 ? 3 : 1); DRAW; } \
+             bcls_end_geo((semi), (mask), (check));                            \
+         }                                                                     \
+     } while (0)
+@@ -3944,7 +4085,7 @@ static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
+         const int bp = bcls_passes(semi, b3d);
+         bcls_begin(1, 0);
+         if (bp & BCLS_CLEAR) { bcls_pass(1, 2); glDrawArrays(GL_TRIANGLES, 0, nverts); }
+-        if (bp & BCLS_SET)   { bcls_pass(1, 1); glDrawArrays(GL_TRIANGLES, 0, nverts); }
++        if (bp & BCLS_SET)   { bcls_pass(1, b3d == 2 ? 3 : 1); glDrawArrays(GL_TRIANGLES, 0, nverts); }
+         /* Back to the state the branch above ended in. */
+         p_glUniform1i(s_tex_uBcls, 0);
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+@@ -4035,6 +4176,7 @@ typedef struct {
+     int8_t  semi;            /* tex: batch semi key; geo: blend mode, -1 opaque */
+     uint8_t mask;            /* tex: batch set-mask; geo: stencil write value */
+     uint8_t check;           /* mask-check state at draw time */
++    int8_t  b3d;             /* bloom marks: 2 = title-tagged lit batch, else -1 (per vertex) */
+     GLuint  tex;             /* sampled texture (bank or raw mirror) */
+     GLuint  palette, hd_tex;
+     int     ax0, ay0, ax1, ay1;  /* draw area, inclusive */
+@@ -4047,6 +4189,7 @@ typedef struct {
+     uint8_t depth;           /* PGXP depth mode (depth_apply) */
+ } HiCmd;
+ static int s_hq_depth_cur = 0;   /* depth mode of the batch being queued */
++static int s_hq_b3d_cur = 0;     /* its bloom-mark class (b3d) */
+ static HiCmd  *s_hq = NULL;
+ static int     s_hq_n = 0, s_hq_cap = 0;
+ static float  *s_hq_v = NULL;
+@@ -4077,6 +4220,7 @@ static HiCmd *hiw_enqueue(int kind, const float *verts, int nverts, int stride)
+     s_hq_vn += nf;
+     c->check = (uint8_t)s_mask_check;
+     c->depth = (uint8_t)s_hq_depth_cur;
++    c->b3d = (int8_t)(s_hq_b3d_cur == 2 ? 2 : -1);
+     c->ax0 = s_area_x1; c->ay0 = s_area_y1; c->ax1 = s_area_x2; c->ay1 = s_area_y2;
+     s_hq_cmds++;
+     return c;
+@@ -4201,7 +4345,7 @@ static void hiw_replay_wide(void) {
+             p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * TEXV * sizeof(float)),
+                            s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+             depth_apply_ex(c->depth, 1);
+-            tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1);
++            tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, c->b3d);
+             depth_restore_ex(c->depth, 1, c->vcount);
+         } else {
+             if (cur != HQ_GEO) {
+@@ -4218,7 +4362,7 @@ static void hiw_replay_wide(void) {
+             p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * 6 * sizeof(float)),
+                            s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+             depth_apply_ex(c->depth, 0);
+-            BCLS_DRAW(c->semi, c->depth, c->mask, c->check, -1, glDrawArrays(GL_TRIANGLES, 0, c->vcount));
++            BCLS_DRAW(c->semi, c->depth, c->mask, c->check, c->b3d, glDrawArrays(GL_TRIANGLES, 0, c->vcount));
+             depth_restore_ex(c->depth, 0, c->vcount);
+         }
+     }
+@@ -4285,7 +4429,7 @@ static void hiw_flush_queue(void) {
+                 p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * TEXV * sizeof(float)),
+                                s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+                 depth_apply_ex(c->depth, 1);
+-                tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1);
++                tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, c->b3d);
+                 depth_restore_ex(c->depth, 1, c->vcount);
+             } else {
+                 if (cur != HQ_GEO) {
+@@ -4299,7 +4443,7 @@ static void hiw_flush_queue(void) {
+                 p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * 6 * sizeof(float)),
+                                s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+                 depth_apply_ex(c->depth, 0);
+-                BCLS_DRAW(c->semi, c->depth, c->mask, c->check, -1, glDrawArrays(GL_TRIANGLES, 0, c->vcount));
++                BCLS_DRAW(c->semi, c->depth, c->mask, c->check, c->b3d, glDrawArrays(GL_TRIANGLES, 0, c->vcount));
+                 depth_restore_ex(c->depth, 0, c->vcount);
+             }
+         }
+@@ -4363,10 +4507,10 @@ static void flush_tex_batch_impl(void) {
+     /* Windowed high-resolution surface: the same batch at S, queued and
+      * replayed in one render pass at the next sync point (see s_hq), with its
+      * native-wide mirror. No-op unless that mode is engaged. */
+-    s_hq_depth_cur = dmode;
++    s_hq_depth_cur = dmode; s_hq_b3d_cur = s_tb_b3d;
+     if ((hiw_on() || (mirror && wide_queue_live())) &&
+         hiw_enqueue_tex(nverts, semi, mirror, s_tb_gate)) mirror = 0;
+-    s_hq_depth_cur = 0;
++    s_hq_depth_cur = 0; s_hq_b3d_cur = 0;
+ 
+     if (mirror) {   /* native-wide mirror */
+         int dx = wide_dx();
+@@ -4496,10 +4640,10 @@ static void flush_flat_batch_impl(void) {
+         wide_bd_scale(s_fb_gate, &sc, &ce);
+         wst_note_draw(g_wide_cur, s_fb, nverts, 6, wide_dx(), sc, ce, s_mask_check);
+     }
+-    s_hq_depth_cur = dmode;
++    s_hq_depth_cur = dmode; s_hq_b3d_cur = b3d;
+     if ((hiw_on() || (mirror && fmode == GL_TRIANGLES && wide_queue_live())) &&
+         hiw_enqueue_geo(s_fb, nverts, semi, mask, mirror, s_fb_gate)) mirror = 0;
+-    s_hq_depth_cur = 0;
++    s_hq_depth_cur = 0; s_hq_b3d_cur = 0;
+ 
+     if (mirror) {
+         int dx = wide_dx();
+@@ -4921,7 +5065,7 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
+     const int dmode = n == 3 ? pgxp_tri_depth_mode(semi) : 0;
+     if (dmode) depth_before_tri();
+     /* Bloom on: 3D sources and the rest never share a batch (BCLS_DRAW). */
+-    const int b3d = s_bcls_on && n == 3 && pgxp_tri_is_3d();
++    const int b3d = !s_bcls_on ? 0 : s_prim_lit ? 2 : (n == 3 && pgxp_tri_is_3d());
+     if (s_fb_n > 0 && (s_fb_mode != GL_TRIANGLES || s_fb_semi != semi ||
+                        s_fb_mask != (int)s_mask_set || s_fb_gate != gate ||
+                        s_fb_depth != dmode || s_fb_b3d != b3d))
+@@ -5014,7 +5158,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
+     const int untracked=(lim && !s_projected_uv_valid) || (!s_pc_valid && !s_pq_valid);
+     /* [video] texture_lod rides in the filter batch key (bit 4) for proven
+      * world geometry only; sprites and HUD keep their exact texels. */
+-    const int filter = s_selected_bank_tex ? 0 :
++    const int filter = s_selected_bank_tex ? 0 : s_prim_smooth ? 3 :
+         ((s_tex_filter==2 && untracked ? 0 : s_tex_filter) |
+          (s_tex_lod && !untracked ? 16 : 0));
+     int lim_buf[4];
+@@ -5088,7 +5232,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
+             else if (tdmode != s_tb_depth) reason = 7;
+             /* Bloom marks a batch in two passes (clear, then sources), so
+              * one batch holds either 3D sources or not: painter order. */
+-            else if (s_bcls_on && pgxp_tri_is_3d() != s_tb_b3d) reason = 7;
++            else if (s_bcls_on && (s_prim_lit ? 2 : pgxp_tri_is_3d()) != s_tb_b3d) reason = 7;
+         }
+         if (reason >= 0) {
+             s_batch_reason[reason]++;
+@@ -5098,7 +5242,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
+         if (s_tb_n == 0) {            /* opening a batch: capture its keyed state */
+             s_tb_semi = batch_semi; s_tb_mask = s_mask_set; s_tb_filter = filter; s_tb_gate = gate;
+             s_tb_depth = tdmode;
+-            s_tb_b3d = s_bcls_on && pgxp_tri_is_3d();
++            s_tb_b3d = !s_bcls_on ? 0 : s_prim_lit ? 2 : pgxp_tri_is_3d();
+             s_tb_bank_tex = s_selected_bank_tex;
+             s_tb_bank_live_clut = s_selected_bank_live_clut;
+             s_tb_hd_tex = hd_tex;
+@@ -5461,6 +5605,7 @@ void gl_renderer_set_dithering(int mode) {
+     if (s_ctx) dither_apply_uniforms();
+ }
+ int gl_renderer_dithering(void) { return s_dither_mode; }
++static void glb_set_prim_smooth(int on) { s_prim_smooth = on & 1; s_prim_lit = (on >> 1) & 1; }
+ static void glb_set_texture_filter(int b) { s_tex_filter = b >= 0 && b <= 3 ? b : 0; sw_set_texture_filter(b != 0); }
+ static int  glb_texture_filter(void) { return s_tex_filter; }
+ 
+@@ -5934,10 +6079,10 @@ static void upload_present_tex(const uint32_t *pixels, int w, int h, int linear)
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     if (w != s_present_w || h != s_present_h) {
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
++        gl_upload_bgra(1, w, h, pixels);
+         s_present_w = w; s_present_h = h;
+     } else {
+-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
++        gl_upload_bgra(0, w, h, pixels);
+     }
+ }
+ 
+@@ -6594,7 +6739,7 @@ static int gl_read_display_argb(int x, int y, int w, int h, uint32_t *out,
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, fbo);
+     glPixelStorei(PSXGL_PACK_ROW_LENGTH, pitch_bytes / 4);
+     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+-    glReadPixels(rx * S, y * S, W, H, GL_BGRA, GL_UNSIGNED_BYTE, out);
++    gl_read_bgra(rx * S, y * S, W, H, out, pitch_bytes / 4);
+     glPixelStorei(PSXGL_PACK_ROW_LENGTH, pack_row);
+     glPixelStorei(GL_PACK_ALIGNMENT, pack_align);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, (GLuint)read_fbo);
+@@ -6699,6 +6844,7 @@ int gl_renderer_init_context(SDL_Window *win) {
+     const char *gpu = (const char *)glGetString(0x1F01 /* GL_RENDERER */);
+     fprintf(stdout, "psxrecomp: OpenGL context created (%s; %s)\n", ver ? ver : "?",
+             gpu ? gpu : "?");
++    s_gl_es = ver && strncmp(ver, "OpenGL ES", 9) == 0;
+     {
+         const char *vendor = (const char *)glGetString(0x1F00 /* GL_VENDOR */);
+         s_vendor_nvidia = (vendor && strstr(vendor, "NVIDIA")) ? 1 : 0;
+@@ -7169,7 +7315,7 @@ int gl_renderer_fbo_peek(int x, int y, int w, int h, uint16_t *out) {
+     coh_record(GL_COH_PEEK, x, y, x + w - 1, y + h - 1);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_raw_fbo);
+     glPixelStorei(GL_PACK_ALIGNMENT, 2);
+-    glReadPixels(x, y, w, h, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT, out);
++    gl_read_px(x, y, w, h, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT, out);
+     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+     return 1;
+@@ -7209,7 +7355,7 @@ int gl_renderer_vram_diff(uint32_t *count, int bbox[4],
+     pack_flush();
+     coh_record(GL_COH_DIFF, 0, 0, VRAM_W - 1, VRAM_H - 1);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_raw_fbo);
+-    glReadPixels(0, 0, VRAM_W, VRAM_H, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT, tmp);
++    gl_read_px(0, 0, VRAM_W, VRAM_H, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT, tmp);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+     uint32_t n = 0;
+     int x0 = VRAM_W, y0 = VRAM_H, x1 = -1, y1 = -1, ns = 0;
+@@ -7630,7 +7776,7 @@ static int glb_render_wide_display(uint32_t *out, int pitch, int base_x,
+     if (!tmp) return 0;
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, fbo);
+     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+-    glReadPixels(0, ry0, W, out_h, GL_BGRA, GL_UNSIGNED_BYTE, tmp);
++    gl_read_bgra(0, ry0, W, out_h, tmp, W);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+ 
+     /* Orientation: the wide FBO stores PS1 y inverted (geo shader maps vram_y=0
+@@ -7675,7 +7821,7 @@ static int glb_wide_dump_full(uint32_t *out, int cap_pixels, int *ow, int *oh,
+     if (!tmp) return 0;
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, fbo);
+     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+-    glReadPixels(0, 0, W, H, GL_BGRA, GL_UNSIGNED_BYTE, tmp);
++    gl_read_bgra(0, 0, W, H, tmp, W);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+     /* Same orientation reasoning as glb_render_wide_display: glReadPixels row 0 =
+      * PS1 top scanline, so copy straight (top-down). */
+@@ -8212,10 +8358,10 @@ static void pass_verify_read(uint8_t **hr, size_t *hr_cap, uint8_t **raw,
+     if (*raw_cap < rn) { free(*raw); *raw = (uint8_t *)malloc(rn); *raw_cap = *raw ? rn : 0; }
+     if (!*hr || !*raw) return;
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_hr_fbo);
+-    glReadPixels(s_pass_x * S, s_pass_y * S, s_pass_w * S, s_pass_h * S,
++    gl_read_px(s_pass_x * S, s_pass_y * S, s_pass_w * S, s_pass_h * S,
+                  GL_RGBA, GL_UNSIGNED_BYTE, *hr);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_raw_fbo);
+-    glReadPixels(s_pass_x, s_pass_y, s_pass_w, s_pass_h, PSXGL_RED_INTEGER,
++    gl_read_px(s_pass_x, s_pass_y, s_pass_w, s_pass_h, PSXGL_RED_INTEGER,
+                  GL_UNSIGNED_SHORT, *raw);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+ }
+@@ -8590,7 +8736,7 @@ int gl_renderer_stereo_stage_readback_pair(uint32_t w,uint32_t h,uint8_t *rgba)
+         p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER,s_capture_read_fbo);
+         p_glBindBuffer(0x88EB,0);glPixelStorei(GL_PACK_ALIGNMENT,1);glPixelStorei(GL_PACK_ROW_LENGTH,0);
+         glPixelStorei(GL_PACK_SKIP_ROWS,0);glPixelStorei(GL_PACK_SKIP_PIXELS,0);
+-        glReadPixels(0,0,w,h*2u,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
++        gl_read_px(0,0,w,h*2u,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+     }
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER,read);p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER,draw);
+     glBindTexture(GL_TEXTURE_2D,texture);glPixelStorei(GL_PACK_ALIGNMENT,pack);
+@@ -8724,7 +8870,11 @@ static void stereo_dump(const StereoPair *p) {
+     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+     for (int eye = 0; eye < 2; eye++) {
+         glBindTexture(GL_TEXTURE_2D, p->tex[eye]);
++#if defined(__ANDROID__)
++        memset(rgb + eye * n, 0, n);   /* ES has no texture readback; debug dump only */
++#else
+         glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb + eye * n);
++#endif
+         snprintf(path, sizeof path, "%s/p%06llu_%s.png", s_stereo_dump_dir,
+                  (unsigned long long)p->id, eye ? "right" : "left");
+         f = fopen(path, "wb");
+@@ -9170,13 +9320,11 @@ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     if (s_osd_tw != ow || s_osd_th != oh) {
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ow, oh, 0,
+-                     GL_BGRA, GL_UNSIGNED_BYTE, px);
++        gl_upload_bgra(1, ow, oh, px);
+         s_osd_tw = ow;
+         s_osd_th = oh;
+     } else {
+-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ow, oh,
+-                        GL_BGRA, GL_UNSIGNED_BYTE, px);
++        gl_upload_bgra(0, ow, oh, px);
+     }
+     if (vx + dw > ww) dw = ww - vx;
+     if (vy + dh > wh) dh = wh - vy;
+@@ -9282,7 +9430,7 @@ static void present_image_ring_capture_gl(void) {
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_pir_fbo);
+     p_glBindBuffer(PSXGL_PIXEL_PACK_BUFFER, s_pir_pbo[cur]);
+     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+-    glReadPixels(0, 0, tw, th, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
++    gl_read_px(0, 0, tw, th, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+     s_pir_pending[cur] = 1;
+     s_pir_pending_w[cur] = tw;
+     s_pir_frame[cur] = (uint32_t)s_frame_count;
+@@ -9982,7 +10130,7 @@ static void gl_swap_with_osd(void) {
+             SDL_GL_GetDrawableSize(s_win, &ww, &wh);
+             if (ww == b_w && wh == b_h && (b_px[b_i] = (uint8_t *)malloc((size_t)ww * wh * 3))) {
+                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-                glReadPixels(0, 0, ww, wh, GL_RGB, GL_UNSIGNED_BYTE, b_px[b_i]);
++                gl_read_px(0, 0, ww, wh, GL_RGB, GL_UNSIGNED_BYTE, b_px[b_i]);
+                 b_kind[b_i] = 0 ? 'g' : 'r';
+                 b_flip[b_i] = 0;
+                 b_i++;
+@@ -10014,7 +10162,7 @@ static void gl_swap_with_osd(void) {
+             snprintf(b_path, sizeof b_path, "%s", shot_path);
+             if (b_w > 0 && b_h > 0 && (b_px[0] = (uint8_t *)malloc((size_t)b_w * b_h * 3))) {
+                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-                glReadPixels(0, 0, b_w, b_h, GL_RGB, GL_UNSIGNED_BYTE, b_px[0]);
++                gl_read_px(0, 0, b_w, b_h, GL_RGB, GL_UNSIGNED_BYTE, b_px[0]);
+                 b_kind[0] = 0 ? 'g' : 'r';
+                 b_flip[0] = 0;
+                 b_i = 1;
+@@ -10031,7 +10179,7 @@ static void gl_swap_with_osd(void) {
+                 uint8_t *flip = rows ? (uint8_t *)malloc((size_t)ww * wh * 3) : NULL;
+                 if (rows && flip) {
+                     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-                    glReadPixels(0, 0, ww, wh, GL_RGB, GL_UNSIGNED_BYTE, rows);
++                    gl_read_px(0, 0, ww, wh, GL_RGB, GL_UNSIGNED_BYTE, rows);
+                     for (int y = 0; y < wh; y++)
+                         memcpy(flip + (size_t)y * ww * 3,
+                                rows + (size_t)(wh - 1 - y) * ww * 3,
+@@ -10066,7 +10214,7 @@ static void gl_swap_with_osd(void) {
+             }
+             if (cap_bytes) {
+                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-                glReadPixels(0, 0, ww, wh, GL_RGB, GL_UNSIGNED_BYTE, cap_rows);
++                gl_read_px(0, 0, ww, wh, GL_RGB, GL_UNSIGNED_BYTE, cap_rows);
+                 for (int y = 0; y < wh; y++)
+                     memcpy(cap_flip + (size_t)y * ww * 3,
+                            cap_rows + (size_t)(wh - 1 - y) * ww * 3, (size_t)ww * 3);
+@@ -10403,7 +10551,7 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
+         present_target_quad(src_tex, tw, th,
+                             src_x, src_y, w, h, linear, lx, ly, lw, lh, 1, 1, src_scale);
+         postfx_note_source(src_fbo, src_tex, tw, th, src_x, src_y, w, h);
+-        if (rth_replaying()) seq_grab(src_fbo, src_x, src_y, w, h, src_scale, 0);
++        seq_grab(src_fbo, src_x, src_y, w, h, src_scale, geometry ? 2 : 0);
+     }
+     PSTAGE(2);
+     pres_record(geometry?GL_PRES_GEOMETRY:GL_PRES_VRAM, disp_x, disp_y, w, h, lx, ly, lw, lh);
+@@ -10556,7 +10704,21 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
+         wide_extras = presentation_gpu_wide_source(disp_x, disp_y, g_wide_w,
+                                                     disp_h, repeated);
+     }
+-    if (!s_native_surface_enabled && s_force_present_remaining <= 0 &&
++    /* Fixed midpoint for a title whose producer redraws the complete wide view
++     * (same contract as the canonical path: a repeated native buffer may be
++     * replaced by the provider's prepared in-between; its crop is the wide
++     * band {0, disp_y, g_wide_w, disp_h} of the private target). */
++    int mid_geo = 0, mid_crop[4] = {0}, mid_scale = 1;
++    GLuint mid_fbo = 0, mid_tex = 0;
++    if (!wide_eligible && g_wide_w <= VRAM_W) {
++        const int repeated = (s_last_present_path == GL_PRES_WIDE ||
++                              s_last_present_path == GL_PRES_GEOMETRY) &&
++            s_last_dx == disp_x && s_last_dy == disp_y &&
++            s_last_dw == g_wide_w && s_last_dh == disp_h;
++        mid_geo = presentation_gpu_source(disp_x, disp_y, g_wide_w, disp_h, repeated,
++                                          mid_crop, &mid_fbo, &mid_tex, &mid_scale);
++    }
++    if (!s_native_surface_enabled && s_force_present_remaining <= 0 && !mid_geo &&
+         s_last_present_path == GL_PRES_WIDE &&
+         s_last_dx == disp_x && s_last_dy == disp_y &&
+         s_last_dw == g_wide_w && s_last_dh == disp_h &&
+@@ -10575,6 +10737,38 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
+     int ww = 0, wh = 0; SDL_GL_GetDrawableSize(s_win, &ww, &wh);
+     int lx, ly, lw, lh;
+     letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
++    if (mid_geo) {
++        p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
++        glDisable(GL_SCISSOR_TEST);
++        glViewport(0, 0, ww, wh);
++        if (lx != 0 || ly != 0 || lw != ww || lh != wh) {
++            glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT);
++        }
++        present_target_quad(mid_tex, (float)VRAM_W, (float)VRAM_H, mid_crop[0], mid_crop[1],
++                            g_wide_w, disp_h, linear, lx, ly, lw, lh, 1, 1, mid_scale);
++        postfx_note_source(mid_fbo, mid_tex, (float)VRAM_W, (float)VRAM_H,
++                           mid_crop[0], mid_crop[1], g_wide_w, disp_h);
++        seq_grab(mid_fbo, mid_crop[0], mid_crop[1], g_wide_w, disp_h, mid_scale, 2);
++        pres_record(GL_PRES_GEOMETRY, disp_x, disp_y, g_wide_w, disp_h, lx, ly, lw, lh);
++        gpu_timeline_note(GTL_PRESENT, GTL_PATH_GEOMETRY,
++                          (uint32_t)disp_x | ((uint32_t)disp_y << 16));
++        hold_capture_drawable();
++        latency_ring_mark(LAT_SWAP_BEGIN);
++        gl_swap_with_osd();
++        latency_ring_mark(LAT_SWAP_END);
++        s_probe_swap++;
++        gl_perf_present_exit(1);
++        present_dirty_rect(0, disp_y, VRAM_W - 1, disp_y + disp_h - 1, 0);
++        present_force_consumed();
++        s_last_present_path = GL_PRES_GEOMETRY;
++        s_last_dx = disp_x; s_last_dy = disp_y; s_last_dw = g_wide_w; s_last_dh = disp_h;
++        /* Display-rate extras follow the wide midpoint as they follow the 4:3 one. */
++        if (presentation_display_unobstructed()) {
++            const int crop[4] = {mid_crop[0], mid_crop[1], g_wide_w, disp_h};
++            presentation_display_arm(g_wide_w, disp_h, linear, 0, crop);
++        }
++        return 1;
++    }
+     wide_blit_center(fbo, disp_x, disp_y, disp_h);   /* fast-path: authoritative centre */
+ 
+     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+@@ -10590,6 +10784,7 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear)
+                         0, disp_y, g_wide_w, disp_h, linear, lx, ly, lw, lh, 1, 1, s_out_scale);
+     postfx_note_source(fbo, tex, (float)g_wide_w * wext, (float)VRAM_H * wext,
+                       0, disp_y, g_wide_w, disp_h);
++    if (wext == 1.0f) seq_grab(fbo, 0, disp_y, g_wide_w, disp_h, s_out_scale, 0);
+     if (!s_hiw && wide_center_is_canonical() && g_wide_w > 2 * g_wide_off)
+         postfx_note_center(s_hr_fbo, s_hr_tex, present_alloc_extent(VRAM_W, s_hr_scale),
+                            present_alloc_extent(VRAM_H, s_hr_scale), disp_x, disp_y,
+@@ -11200,6 +11395,7 @@ static const GpuRenderBackend GL_BACKEND = {
+     .set_semi_transparency = glb_set_semi_transparency, .set_mask_bits = glb_set_mask_bits,
+     .set_texture_window = glb_set_texture_window, .set_color_modulation = glb_set_color_modulation,
+     .set_precise_triangle = glb_set_precise_triangle,
++    .set_prim_smooth = glb_set_prim_smooth,
+     .set_perspective_triangle = glb_set_perspective_triangle,
+     .set_dither = glb_set_dither,
+     .fill_rect = glb_fill_rect, .copy_rect = glb_copy_rect,
+@@ -11691,6 +11887,8 @@ static void rtb_set_precise_triangle(int en, int32_t x0, int32_t y0, int32_t x1,
+     RTH_DIRECT_OR(RTH_REC(RTH_PRECISE, 0, en, x0, y0, x1, y1, x2, y2));
+     glb_set_precise_triangle(en, x0, y0, x1, y1, x2, y2);
+ }
++static void rtb_set_prim_smooth(int on) {
++    RTH_DIRECT_OR(RTH_REC(RTH_SMOOTH, 0, on)); glb_set_prim_smooth(on); }
+ static void rtb_set_depth_triangle(int en, float z0, float z1, float z2) {
+     if (rth_record_mode()) {
+         int32_t v[4] = { en, 0, 0, 0 };
+@@ -11921,6 +12119,7 @@ static const GpuRenderBackend GL_RT_BACKEND = {
+     .set_semi_transparency = rtb_set_semi_transparency, .set_mask_bits = rtb_set_mask_bits,
+     .set_texture_window = rtb_set_texture_window, .set_color_modulation = rtb_set_color_modulation,
+     .set_precise_triangle = rtb_set_precise_triangle,
++    .set_prim_smooth = rtb_set_prim_smooth,
+     .set_perspective_triangle = rtb_set_perspective_triangle,
+     .set_dither = rtb_set_dither,
+     .fill_rect = rtb_fill_rect, .copy_rect = rtb_copy_rect,
+@@ -11992,6 +12191,7 @@ static void gl_rth_exec_inner(void *user, const RtCmd *c, const void *payload) {
+     case RTH_TWIN:      glb_set_texture_window((uint32_t)v[0]); break;
+     case RTH_MOD:       glb_set_color_modulation(v[0], v[1], v[2], v[3]); break;
+     case RTH_PRECISE:   glb_set_precise_triangle(v[0], v[1], v[2], v[3], v[4], v[5], v[6]); break;
++    case RTH_SMOOTH:    glb_set_prim_smooth(v[0]); break;
+     case RTH_PERSP: {
+         float q[3];
+         memcpy(q, &v[1], sizeof q);
+diff --git a/runtime/src/gpu_hd_textures.cpp b/runtime/src/gpu_hd_textures.cpp
+index d5a8ab8a..3908d6f8 100644
+--- a/runtime/src/gpu_hd_textures.cpp
++++ b/runtime/src/gpu_hd_textures.cpp
+@@ -15,6 +15,9 @@
+ #include <deque>
+ #include <filesystem>
+ #include <memory>
++#include <mutex>
++#include <atomic>
++#include <unordered_map>
+ #include <new>
+ #include <string>
+ #include <vector>
+@@ -473,8 +476,12 @@ extern "C" void gpu_hd_textures_end_copy(void) {
+         gpu_hd_textures_reset_tracking();
+ }
+ namespace {
++/* HD text glyph records (defined below): part of the residency sidecar. */
++void glyph_records_save(std::vector<uint8_t>& out);
++bool glyph_records_load(const uint8_t* data, size_t size);
++void glyph_records_clear();
+ constexpr uint32_t kResidencyMagic = 0x52444850u; /* "PHDR" */
+-constexpr uint32_t kResidencyVersion = 2u;   /* 2: + the pack's identity */
++constexpr uint32_t kResidencyVersion = 3u;   /* 2: + the pack's identity; 3: + glyph records */
+ constexpr size_t kResidencyHeader = 16u;
+ void put32(uint8_t* at, uint32_t v) { for (int i = 0; i < 4; ++i) at[i] = uint8_t(v >> (8 * i)); }
+ uint32_t get32(const uint8_t* at) { uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= uint32_t(at[i]) << (8 * i); return v; }
+@@ -482,28 +489,48 @@ uint32_t get32(const uint8_t* at) { uint32_t v = 0; for (int i = 0; i < 4; ++i)
+ extern "C" int gpu_hd_textures_residency_save(uint8_t** data, size_t* size) {
+     if (data) *data = nullptr;
+     if (size) *size = 0;
+-    if (!data || !size || !session || !session->beetle || !native_vram) return 0;
++    if (!data || !size || !session || !native_vram) return 0;
++    /* Upload tracking exists only for native packs; glyph records for any. */
+     uint8_t* tracking = nullptr; size_t tracking_size = 0;
+-    if (!hd_texture_pack_tracking_state_save(session->beetle, &tracking, &tracking_size)) return 0;
+-    uint8_t* out = static_cast<uint8_t*>(std::malloc(kResidencyHeader + tracking_size));
++    if (session->beetle &&
++        !hd_texture_pack_tracking_state_save(session->beetle, &tracking, &tracking_size)) return 0;
++    std::vector<uint8_t> glyphs;
++    try { glyph_records_save(glyphs); } catch (const std::exception&) { glyphs.clear(); }
++    if (!session->beetle && glyphs.size() <= 8u) return 0;
++    const size_t total = kResidencyHeader + 4u + tracking_size + glyphs.size();
++    uint8_t* out = static_cast<uint8_t*>(std::malloc(total));
+     if (!out) { std::free(tracking); return 0; }
+     put32(out, kResidencyMagic); put32(out + 4, kResidencyVersion);
+     put32(out + 8, hd_texture_crc32_words_le(native_vram, kVramWords));
+-    put32(out + 12, hd_texture_pack_identity(session->beetle));
+-    if (tracking_size) std::memcpy(out + kResidencyHeader, tracking, tracking_size);
++    put32(out + 12, session->beetle ? hd_texture_pack_identity(session->beetle) : 0u);
++    put32(out + kResidencyHeader, static_cast<uint32_t>(tracking_size));
++    if (tracking_size) std::memcpy(out + kResidencyHeader + 4u, tracking, tracking_size);
++    if (!glyphs.empty()) std::memcpy(out + kResidencyHeader + 4u + tracking_size, glyphs.data(), glyphs.size());
+     std::free(tracking);
+-    *data = out; *size = kResidencyHeader + tracking_size;
++    *data = out; *size = total;
+     return 1;
+ }
+ extern "C" int gpu_hd_textures_residency_load(const uint8_t* data, size_t size) {
+-    if (!data || size < kResidencyHeader || !session || !session->beetle || !native_vram) return 0;
++    if (!data || size < kResidencyHeader || !session || !native_vram) return 0;
+     if (get32(data) != kResidencyMagic || get32(data + 4) != kResidencyVersion) return 0;
+     /* Saved with another pack: its residency names other uploads. */
+-    if (get32(data + 12) != hd_texture_pack_identity(session->beetle)) return 0;
++    if (get32(data + 12) != (session->beetle ? hd_texture_pack_identity(session->beetle) : 0u)) return 0;
+     if (get32(data + 8) != hd_texture_crc32_words_le(native_vram, kVramWords)) return 0;
+-    if (!hd_texture_pack_tracking_state_check(data + kResidencyHeader, size - kResidencyHeader)) return 0;
+-    return hd_texture_pack_tracking_state_load(session->beetle, data + kResidencyHeader,
+-                                               size - kResidencyHeader);
++    if (size < kResidencyHeader + 4u) return 0;
++    const size_t tracking_size = get32(data + kResidencyHeader);
++    if (tracking_size > size - kResidencyHeader - 4u) return 0;
++    const uint8_t* tracking = data + kResidencyHeader + 4u;
++    if (session->beetle) {
++        if (!hd_texture_pack_tracking_state_check(tracking, tracking_size)) return 0;
++        if (!hd_texture_pack_tracking_state_load(session->beetle, tracking, tracking_size)) return 0;
++    } else if (tracking_size) {
++        return 0;
++    }
++    /* Same VRAM as when saved: its text glyphs are the ones recorded then. */
++    try {
++        (void)glyph_records_load(tracking + tracking_size, size - kResidencyHeader - 4u - tracking_size);
++    } catch (const std::exception&) {}
++    return 1;
+ }
+ extern "C" void gpu_hd_textures_invalidate(int x, int y, int width, int height) {
+     if (!session || width < 1 || height < 1) return;
+@@ -551,6 +578,10 @@ extern "C" void gpu_hd_textures_track_upload(int x, int y, int width, int height
+ }
+ extern "C" void gpu_hd_textures_restage(void) {
+     gpu_hd_textures_reset_tracking();
++    /* VRAM came from a state: a glyph recorded before may sit where another
++     * letter now is, and a near-subset shape (U under O) would still verify.
++     * The residency sidecar of that state brings its own records back. */
++    glyph_records_clear();
+     if (!session || !session->beetle || !native_vram) return;
+     /* Only a rectangle whose restored words still hash to a replacement key
+      * becomes resident again: the same words at the same place as an upload
+@@ -566,6 +597,220 @@ extern "C" void gpu_hd_textures_restage(void) {
+             hd_texture_pack_track_upload(session->beetle, r[0], r[1], r[2], r[3], words.data(), count, nullptr);
+     }
+ }
++/* ---- HD text glyphs ----------------------------------------------------
++ * A title's own text renderer reports each glyph it writes into 4bpp VRAM
++ * (font cell, texel position and the two palette indices it used). A draw
++ * that samples verified glyphs gets a composition: native texels, with each
++ * glyph's own texels replaced by its high-resolution shape painted in the
++ * draw's palette. Records are host presentation state only: a record is used
++ * only while VRAM still holds exactly that glyph, so clears, overwrites and
++ * savestates fall back to the native texels. */
++namespace {
++struct GlyphDef {
++    uint8_t w = 0, h = 0, draw_h = 0, scale = 0;
++    std::vector<uint8_t> native, hd; /* classes 0 empty, 1..3 -> GlyphPlace::index */
++};
++struct GlyphPlace { uint16_t id, x, y; uint8_t index[3]; };
++constexpr int kGlyphCellW = 64, kGlyphCellH = 16;   /* texels */
++constexpr int kGlyphGridW = 4096 / kGlyphCellW, kGlyphGridH = 512 / kGlyphCellH;
++constexpr size_t kGlyphMax = 8192;
++std::mutex glyph_mutex;
++std::vector<GlyphDef> glyph_defs;
++std::unordered_map<uint32_t, GlyphPlace> glyph_places;
++std::vector<uint32_t> glyph_grid[kGlyphGridW * kGlyphGridH];
++std::atomic<size_t> glyph_live{0};
++uint32_t glyph_key(uint32_t x, uint32_t y) { return (y << 12) | x; }
++int glyph_nibble(const uint16_t* vram, int x, int y) {
++    return (vram[(y & 511) * 1024 + ((x >> 2) & 1023)] >> ((x & 3) * 4)) & 15;
++}
++bool glyph_verified(const uint16_t* vram, const GlyphPlace& g) {
++    if (g.id >= glyph_defs.size() || !glyph_defs[g.id].scale) return false;
++    const GlyphDef& d = glyph_defs[g.id];
++    int ink = 0, ink_ok = 0, all = 0, lit = 0;
++    for (int y = 0; y < d.h; ++y) for (int x = 0; x < d.w; ++x) {
++        const uint8_t c = d.native[size_t(y) * d.w + x];
++        if (!c) continue;
++        const int n = glyph_nibble(vram, g.x + x, g.y + y);
++        ++all; if (n) ++lit;
++        if (c == 1) { ++ink; if (n == g.index[0]) ++ink_ok; }
++    }
++    /* Neighbouring glyphs may overlap a shadow column; demand the ink. */
++    return ink > 0 && ink_ok * 5 >= ink * 4 && lit * 10 >= all * 9;
++}
++void glyph_unlink(uint32_t key) {
++    const uint32_t x = key & 4095, y = key >> 12;
++    auto& cell = glyph_grid[(y / kGlyphCellH) * kGlyphGridW + x / kGlyphCellW];
++    cell.erase(std::remove(cell.begin(), cell.end(), key), cell.end());
++}
++void glyph_pixel(uint16_t word, uint8_t* out) {
++    out[0] = static_cast<uint8_t>(((word & 31u) * 255u + 15u) / 31u);
++    out[1] = static_cast<uint8_t>((((word >> 5) & 31u) * 255u + 15u) / 31u);
++    out[2] = static_cast<uint8_t>((((word >> 10) & 31u) * 255u + 15u) / 31u);
++    out[3] = !word ? 0 : (word & 0x8000u) ? 128 : 255;
++}
++/* Caller holds glyph_mutex. Returns 1 with a composition for this draw. */
++bool glyph_compose(const HdTextureDrawQuery& query, std::shared_ptr<Composition>& out) {
++    const int qx0 = query.page_x * 4 + query.u_first, qx1 = query.page_x * 4 + query.u_last;
++    const int qy0 = query.page_y + query.v_first, qy1 = query.page_y + query.v_last;
++    std::vector<GlyphPlace> hits;
++    for (int cy = std::max(0, (qy0 - 15) / kGlyphCellH); cy <= std::min(kGlyphGridH - 1, qy1 / kGlyphCellH); ++cy)
++        for (int cx = std::max(0, (qx0 - 15) / kGlyphCellW); cx <= std::min(kGlyphGridW - 1, qx1 / kGlyphCellW); ++cx)
++            for (uint32_t key : glyph_grid[cy * kGlyphGridW + cx]) {
++                const auto it = glyph_places.find(key);
++                if (it == glyph_places.end()) continue;
++                const GlyphPlace& g = it->second;
++                if (g.id >= glyph_defs.size() || !glyph_defs[g.id].scale) continue;
++                const GlyphDef& d = glyph_defs[g.id];
++                if (g.x + d.w <= qx0 || g.x > qx1 || g.y + d.h <= qy0 || g.y > qy1) continue;
++                if (glyph_verified(query.vram, g)) hits.push_back(g);
++            }
++    if (hits.empty()) return false;
++    std::sort(hits.begin(), hits.end(), [](const GlyphPlace& a, const GlyphPlace& b) {
++        return a.y != b.y ? a.y < b.y : a.x < b.x; });
++    const int scale = glyph_defs[hits[0].id].scale;
++    std::array<uint16_t,256> palette{};
++    for (size_t i = 0; i < 16; ++i)
++        palette[i] = query.vram[(query.clut_y & 511u) * 1024u + ((query.clut_x + i) & 1023u)];
++    const unsigned first_word = query.u_first / 4, last_word = query.u_last / 4;
++    const uint32_t native_width = query.u_last - query.u_first + 1;
++    const uint32_t native_height = query.v_last - query.v_first + 1;
++    std::vector<uint64_t> signature{UINT64_C(0x474C5950) << 32,
++        static_cast<uint64_t>(query.page_x) | (static_cast<uint64_t>(query.page_y) << 16),
++        static_cast<uint64_t>(query.u_first) | (static_cast<uint64_t>(query.v_first) << 8) |
++            (static_cast<uint64_t>(query.u_last) << 16) | (static_cast<uint64_t>(query.v_last) << 24),
++        duck_texture_hash_rect(query.vram, query.vram_word_count, query.page_x + first_word,
++            query.page_y + query.v_first, last_word - first_word + 1, native_height),
++        duck_texture_hash_words_le(palette.data(), 16)};
++    for (const auto& g : hits)
++        signature.push_back(uint64_t(g.id) | (uint64_t(g.x) << 16) | (uint64_t(g.y) << 32) |
++                            (uint64_t(g.index[0] & 15) << 48) | (uint64_t(g.index[1] & 15) << 52) |
++                            (uint64_t(g.index[2] & 15) << 56));
++    if (auto cached = find_composition(signature, 1)) { out = cached; return true; }
++    const uint32_t width = native_width * scale, height = native_height * scale;
++    const size_t bytes = size_t(width) * height * 4u;
++    if (width > kCompositionDimension || height > kCompositionDimension || bytes > kCompositionBudget) return false;
++    while (!session->compositions.empty() && (session->compositions.size() >= kCompositionCount ||
++           session->composition_bytes + bytes > kCompositionBudget)) {
++        auto oldest = std::min_element(session->compositions.begin(), session->compositions.end(),
++            [](const auto& a, const auto& b) { return a->last_use < b->last_use; });
++        session->composition_bytes -= (*oldest)->rgba.size(); session->compositions.erase(oldest);
++    }
++    auto result = std::make_shared<Composition>();
++    ++session->diag.composition_builds;
++    session->diag.composition_pixels += uint64_t(width) * height;
++    result->signature = std::move(signature); result->width = width; result->height = height;
++    result->ready_mask = 1;
++    result->rgba.resize(bytes);
++    uint8_t* rgba = result->rgba.data();
++    for (uint32_t y = 0; y < height; ++y) for (uint32_t x = 0; x < width; ++x)
++        native_pixel(query, palette, query.u_first + x / scale, query.v_first + y / scale,
++            rgba + (size_t(y) * width + x) * 4);
++    const int ox = qx0, oy = qy0;
++    auto put = [&](int hx, int hy, uint16_t word) {
++        if (hx < 0 || hy < 0 || hx >= int(width) || hy >= int(height)) return;
++        glyph_pixel(word, rgba + (size_t(hy) * width + hx) * 4);
++    };
++    /* Erase every reported glyph's native texels, then paint class 3, 2, 1
++     * across all glyphs, so a neighbour's shadow never covers a stroke. */
++    for (const auto& g : hits) {
++        const GlyphDef& d = glyph_defs[g.id];
++        for (int y = 0; y < d.h; ++y) for (int x = 0; x < d.w; ++x) {
++            if (!d.native[size_t(y) * d.w + x]) continue;
++            for (int sy = 0; sy < scale; ++sy) for (int sx = 0; sx < scale; ++sx)
++                put((g.x + x - ox) * scale + sx, (g.y + y - oy) * scale + sy, palette[0]);
++        }
++    }
++    for (int pass = 3; pass >= 1; --pass)
++        for (const auto& g : hits) {
++            const GlyphDef& d = glyph_defs[g.id];
++            const int hw = d.w * d.scale, hh = d.draw_h * d.scale;
++            const uint16_t word = palette[g.index[pass - 1] & 15];
++            for (int y = 0; y < hh; ++y) for (int x = 0; x < hw; ++x)
++                if (d.hd[size_t(y) * hw + x] == pass)
++                    put((g.x - ox) * scale + x, (g.y - oy) * scale + y, word);
++        }
++    result->cache_key = (UINT64_C(1) << 63) | ++composition_serial;
++    result->last_use = ++session->composition_clock;
++    session->compositions.push_back(result); session->composition_bytes += bytes;
++    out = result;
++    return true;
++}
++} // namespace
++
++extern "C" int gpu_hd_glyph_define(uint16_t id, uint8_t w, uint8_t h, uint8_t draw_h,
++                                   uint8_t scale, const uint8_t* native, const uint8_t* hd) {
++    if (!w || !h || draw_h < h || !scale || scale > 8 || !native || !hd || w > 32 || draw_h > 32) return 0;
++    try {
++        std::lock_guard<std::mutex> lock(glyph_mutex);
++        if (glyph_defs.size() <= id) glyph_defs.resize(size_t(id) + 1);
++        GlyphDef& d = glyph_defs[id];
++        d.w = w; d.h = h; d.draw_h = draw_h; d.scale = scale;
++        d.native.assign(native, native + size_t(w) * h);
++        d.hd.assign(hd, hd + size_t(w) * scale * draw_h * scale);
++        return 1;
++    } catch (const std::exception&) { return 0; }
++}
++extern "C" void gpu_hd_glyph_place(uint16_t id, uint16_t texel_x, uint16_t y,
++                                   uint8_t index1, uint8_t index2, uint8_t index3) {
++    if (texel_x >= 4096 || y >= 512) return;
++    try {
++        std::lock_guard<std::mutex> lock(glyph_mutex);
++        const uint32_t key = glyph_key(texel_x, y);
++        if (glyph_places.size() >= kGlyphMax && !glyph_places.count(key)) {
++            /* Keep what VRAM still shows; text drawn since replaced the rest. */
++            for (auto it = glyph_places.begin(); it != glyph_places.end();) {
++                if (native_vram && glyph_verified(native_vram, it->second)) { ++it; continue; }
++                glyph_unlink(it->first); it = glyph_places.erase(it);
++            }
++            if (glyph_places.size() >= kGlyphMax) {
++                glyph_places.clear();
++                for (auto& cell : glyph_grid) cell.clear();
++            }
++        }
++        auto [it, fresh] = glyph_places.insert_or_assign(key, GlyphPlace{id, texel_x, y, {index1, index2, index3}});
++        (void)it;
++        if (fresh) glyph_grid[(y / kGlyphCellH) * kGlyphGridW + texel_x / kGlyphCellW].push_back(key);
++        glyph_live.store(glyph_places.size(), std::memory_order_relaxed);
++    } catch (const std::exception&) {}
++}
++extern "C" void gpu_hd_glyph_clear(void) {
++    std::lock_guard<std::mutex> lock(glyph_mutex);
++    glyph_places.clear();
++    for (auto& cell : glyph_grid) cell.clear();
++    glyph_live.store(0, std::memory_order_relaxed);
++}
++namespace {
++constexpr uint32_t kGlyphRecordsMagic = 0x48594C47u; /* "GLYH" */
++constexpr size_t kGlyphRecordSize = 9u;
++void glyph_records_clear() { gpu_hd_glyph_clear(); }
++void glyph_records_save(std::vector<uint8_t>& out) {
++    std::lock_guard<std::mutex> lock(glyph_mutex);
++    out.resize(8u + glyph_places.size() * kGlyphRecordSize);
++    put32(out.data(), kGlyphRecordsMagic);
++    put32(out.data() + 4, static_cast<uint32_t>(glyph_places.size()));
++    uint8_t* at = out.data() + 8;
++    for (const auto& kv : glyph_places) {
++        const GlyphPlace& g = kv.second;
++        at[0] = uint8_t(g.id); at[1] = uint8_t(g.id >> 8);
++        at[2] = uint8_t(g.x); at[3] = uint8_t(g.x >> 8);
++        at[4] = uint8_t(g.y); at[5] = uint8_t(g.y >> 8);
++        at[6] = g.index[0]; at[7] = g.index[1]; at[8] = g.index[2];
++        at += kGlyphRecordSize;
++    }
++}
++bool glyph_records_load(const uint8_t* data, size_t size) {
++    gpu_hd_glyph_clear();
++    if (size < 8u || get32(data) != kGlyphRecordsMagic) return false;
++    const size_t count = get32(data + 4);
++    if (count > kGlyphMax || size < 8u + count * kGlyphRecordSize) return false;
++    const uint8_t* at = data + 8;
++    for (size_t i = 0; i < count; ++i, at += kGlyphRecordSize)
++        gpu_hd_glyph_place(uint16_t(at[0] | (at[1] << 8)), uint16_t(at[2] | (at[3] << 8)),
++                           uint16_t(at[4] | (at[5] << 8)), at[6], at[7], at[8]);
++    return true;
++}
++} // namespace
++
+ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+                                             const int limits[4], uint32_t window,
+                                             int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
+@@ -577,6 +822,29 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+     if (!make_query(tp, cx, cy, limits, window, query)) return 0;
+     dump_query(query, semi);
+     if (!session->replacements) return 0;
++    if (query.depth == HD_TEXTURE_DEPTH_4BPP && glyph_live.load(std::memory_order_relaxed)) {
++        std::shared_ptr<Composition> composed;
++        bool hit = false;
++        try {
++            std::lock_guard<std::mutex> lock(glyph_mutex);
++            hit = glyph_compose(query, composed);
++        } catch (const std::exception&) { hit = false; }
++        if (hit && composed) {
++            std::unique_ptr<Lease> glyph_lease(new (std::nothrow) Lease);
++            if (!glyph_lease) return 0;
++            glyph_lease->composition = composed;
++            ++session->diag.matched_draws;
++            image->rgba = composed->rgba.data(); image->width = composed->width;
++            image->height = composed->height; image->stride = composed->width * 4u;
++            image->source_width = query.u_last - query.u_first + 1;
++            image->source_height = query.v_last - query.v_first + 1;
++            image->origin_u = query.u_first; image->origin_v = query.v_first;
++            image->cache_key = composed->cache_key; image->alpha_mode = 4;
++            image->generation = generation; image->lease = glyph_lease.release();
++            ++session->diag.ready_draws;
++            return 1;
++        }
++    }
+     /* The lease is made only for a draw that matched: most textured draws
+      * (world geometry) miss, thousands per frame on the render thread. */
+     std::unique_ptr<Lease> lease;
+diff --git a/runtime/src/gpu_render.c b/runtime/src/gpu_render.c
+index 5572f25f..13408d33 100644
+--- a/runtime/src/gpu_render.c
++++ b/runtime/src/gpu_render.c
+@@ -182,6 +182,9 @@ void gr_set_precise_triangle(int enabled, int32_t x0, int32_t y0, int32_t x1, in
+     if (g_b->set_precise_triangle)
+         g_b->set_precise_triangle(enabled, x0, y0, x1, y1, x2, y2);
+ }
++void gr_set_prim_smooth(int on) {
++    if (g_b->set_prim_smooth) g_b->set_prim_smooth(on);
++}
+ void gr_set_perspective_triangle(int enabled, float q0, float q1, float q2) {
+     g_hd_perspective = enabled && q0 > 0 && q1 > 0 && q2 > 0;
+     if (g_b->set_perspective_triangle)
+diff --git a/runtime/src/gpu_vk_renderer.c b/runtime/src/gpu_vk_renderer.c
+index a69369dc..1b0e7d05 100644
+--- a/runtime/src/gpu_vk_renderer.c
++++ b/runtime/src/gpu_vk_renderer.c
+@@ -1756,6 +1756,18 @@ static int create_swapchain(void) {
+ #endif
+         ext.width = (uint32_t)w; ext.height = (uint32_t)h;
+     }
++#if defined(__ANDROID__)
++    /* Phones and handhelds often have a portrait-native panel shown in
++     * landscape: the surface then reports a 90/270 degree currentTransform
++     * and an extent in the panel's native orientation. The renderer draws
++     * upright images only, so ask for an identity swapchain (the compositor
++     * rotates it). The reported extent is already the landscape window's. */
++    VkSurfaceTransformFlagBitsKHR sc_transform = caps.currentTransform;
++    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
++        sc_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++    fprintf(stderr, "psxrecomp: vulkan: swapchain %ux%u (surface transform 0x%x -> 0x%x)\n",
++            ext.width, ext.height, (unsigned)caps.currentTransform, (unsigned)sc_transform);
++#endif
+     s_sc_extent = ext;
+ 
+     uint32_t img_count = caps.minImageCount + 1;
+@@ -1775,7 +1787,11 @@ static int create_swapchain(void) {
+     ci.imageArrayLayers = 1;
+     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
++#if defined(__ANDROID__)
++    ci.preTransform = sc_transform;
++#else
+     ci.preTransform = caps.currentTransform;
++#endif
+     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+     ci.presentMode = choose_present_mode();
+     ci.clipped = VK_TRUE;
+@@ -2483,11 +2499,41 @@ void vk_renderer_set_present_mode(int mode) { s_present_mode_req = mode; }
+ /* Acquire a swapchain image, run `record` (which leaves it in
+  * PRESENT_SRC_KHR-ready state), submit, present. record may be NULL for a
+  * blank (the image is cleared to black). Returns 1 on success. */
++/* The window surface dies when the app leaves the screen on Android (its
++ * ANativeWindow is destroyed); acquire/present then report SURFACE_LOST or
++ * OUT_OF_DATE and the swapchain cannot be rebuilt on the old VkSurfaceKHR.
++ * Rebuild the surface from the SDL window, which holds the new native
++ * window once the app is back. Until then this fails quietly each frame. */
++static int s_surface_lost;
++static void destroy_swapchain(void);
++static int recreate_surface(void) {
++    p_vkDeviceWaitIdle(s_dev);
++    if (s_swapchain) destroy_swapchain();
++    if (s_surface) { p_vkDestroySurfaceKHR(s_instance, s_surface, NULL); s_surface = VK_NULL_HANDLE; }
++#if defined(PSX_SDL3)
++    if (!SDL_Vulkan_CreateSurface(s_win, s_instance, NULL, &s_surface)) { s_surface = VK_NULL_HANDLE; return 0; }
++#else
++    if (!SDL_Vulkan_CreateSurface(s_win, s_instance, &s_surface)) { s_surface = VK_NULL_HANDLE; return 0; }
++#endif
++    VkBool32 ok = VK_FALSE;
++    p_vkGetPhysicalDeviceSurfaceSupportKHR(s_phys, s_qfam, s_surface, &ok);
++    if (!ok || !create_swapchain()) return 0;
++    s_surface_lost = 0;
++    fprintf(stdout, "psxrecomp: vulkan: window surface rebuilt\n");
++    return 1;
++}
++
+ static int acquire_present(VkImage *out_sc, VkCommandBuffer *out_cb,
+                            uint32_t *out_idx, uint32_t *out_frame) {
++    if (s_surface_lost && !recreate_surface()) return 0;
+     /* A failed recreation leaves no image-owned handles. Retry before
+      * acquiring; frame acquire/fence resources remain separate. */
+-    if (!s_swapchain && !create_swapchain()) return 0;
++    if (!s_swapchain && !create_swapchain()) {
++#if defined(__ANDROID__)
++        s_surface_lost = 1;
++#endif
++        return 0;
++    }
+     uint32_t fr = s_frame_idx % VK_FRAMES;
+     p_vkWaitForFences(s_dev, 1, &s_fence[fr], VK_TRUE, UINT64_MAX);
+     uint32_t img_idx = 0;
+@@ -2495,10 +2541,19 @@ static int acquire_present(VkImage *out_sc, VkCommandBuffer *out_cb,
+     VkResult r = p_vkAcquireNextImageKHR(s_dev, s_swapchain, UINT64_MAX,
+                                          s_sem_acquire[fr], VK_NULL_HANDLE, &img_idx);
+     s_perf_cur.acquire_us += perf_elapsed_us(acquire_start);
++    if (r == VK_ERROR_SURFACE_LOST_KHR) {
++        s_surface_lost = 1;
++        return 0;
++    }
+     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+         p_vkDeviceWaitIdle(s_dev);
+         destroy_swapchain();
+-        if (!create_swapchain()) return 0;
++        if (!create_swapchain()) {
++#if defined(__ANDROID__)
++            s_surface_lost = 1;
++#endif
++            return 0;
++        }
+         return 0;  /* skip this frame; next one uses the new swapchain */
+     }
+     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return 0;
+@@ -2673,6 +2728,7 @@ static void submit_present(VkCommandBuffer cb, uint32_t img_idx, uint32_t fr) {
+                                (int)s_sc_extent.width, (int)s_sc_extent.height, 0, 0);
+     const VkResult present_result = p_vkQueuePresentKHR(s_queue, &pi);
+     psx_video_telemetry_present(present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR);
++    if (present_result == VK_ERROR_SURFACE_LOST_KHR) s_surface_lost = 1;
+     s_perf_cur.present_us += perf_elapsed_us(present_start);
+     perf_cadence_present();
+     s_frame_idx++;
+diff --git a/runtime/src/host_overlay.c b/runtime/src/host_overlay.c
+index ceb00dea..c2b864f7 100644
+--- a/runtime/src/host_overlay.c
++++ b/runtime/src/host_overlay.c
+@@ -343,8 +343,39 @@ void psx_relaunch_self_with(int argc, char** argv, const char* const* extra, int
+ #if defined(__APPLE__)
+ #include <mach-o/dyld.h>
+ #endif
++#if defined(__ANDROID__)
++#include <jni.h>
++#include <SDL3/SDL_system.h>
++/* Android has no exec of the app: the activity's relaunch() starts a helper
++ * activity in its own process, which ends this one and opens the game again
++ * with the activity's usual arguments (disc, no launcher). This thread then
++ * waits to be ended. Returns only when the activity has no relaunch(). */
++static void psx_android_relaunch(void) {
++    JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
++    jobject activity = (jobject)SDL_GetAndroidActivity();
++    if (!env || !activity) return;
++    jclass cls = (*env)->GetObjectClass(env, activity);
++    jmethodID m = cls ? (*env)->GetMethodID(env, cls, "relaunch", "()V") : NULL;
++    if (!m) {
++        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++        (*env)->DeleteLocalRef(env, activity);
++        return;
++    }
++    fflush(NULL);
++    (*env)->CallVoidMethod(env, activity, m);
++    (*env)->DeleteLocalRef(env, cls);
++    (*env)->DeleteLocalRef(env, activity);
++    for (int i = 0; i < 100; ++i) usleep(100000);
++    _exit(0);
++}
++#endif
+ void psx_relaunch_self(int argc, char** argv) { psx_relaunch_self_with(argc, argv, NULL, 0); }
+ void psx_relaunch_self_with(int argc, char** argv, const char* const* extra, int extra_n) {
++#if defined(__ANDROID__)
++    (void)argc; (void)argv; (void)extra; (void)extra_n;
++    psx_android_relaunch();
++    return;
++#endif
+     char path[4096];
+     char** av = argv;
+     if (!argv || !argv[0]) return;
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index c624e596..92e89eb4 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -219,6 +219,10 @@ static constexpr bool kLauncherNativeMouse = false;
+ #include "launcher_theme_overrides.h" /* game colors staged by LAUNCHER_THEME */
+ #define PSX_HAS_GAME_THEME 1
+ #endif
++#if __has_include("launcher_i18n.h")
++#include "launcher_i18n.h" /* runtime UI language (menus) */
++#define PSX_HAS_UI_I18N 1
++#endif
+ #include "launcher_boot_timing.h" /* PSX_LAUNCHER_BOOT_TIMING stamps */
+ #if defined(PSX_MEMORY_CARD_MANAGER) && defined(RECOMP_LAUNCHER_HAS_CARD_MANAGER)
+ #include "psx_card_manager/launcher_service.hpp"
+@@ -2290,9 +2294,18 @@ static void update_adaptive_widescreen() {
+ /* SDL GL attributes are global inputs to the next context creation.  Set the
+  * runtime requirements immediately before every GL window, because launcher
+  * teardown resets them and macOS otherwise supplies a legacy 2.1 context. */
++extern "C" int gl_renderer_es_requested(void);
+ static void configure_core_gl_context_attributes() {
+-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+     int major = 3, minor = 3;
++    if (gl_renderer_es_requested()) {   /* OpenGL ES 3.2: Android, or PSX_GL_ES=1 */
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
++        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
++        SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
++        return;
++    }
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+ #if defined(PSX_OPENXR)
+     /* Opt-in headset context (docs/OPENXR_RENDERING.md). Ordinary GL launches
+      * keep the historic 3.3. The environment variable is PSX_OPENXR_ENABLE;
+@@ -3517,9 +3530,29 @@ static std::filesystem::path resolve_overlay_compiler_path(
+     return path;
+ }
+ 
++/* Title hook: a game may swap the chosen image for one derived from it
++ * (Saiyuki applies its translation patch to the original disc). The default
++ * keeps the path; a title's hook_sources define the strong symbol. UTF-8 in/out. */
++extern "C" __attribute__((weak)) int psx_title_prepare_disc(const char*, char*, size_t) { return 0; }
++
++/* Title hook: a windowless command the title handles before anything starts
++ * (Saiyuki: --prepare-disc for a frontend's setup step). Returns the exit
++ * code, or -1 when the command line is not the title's. UTF-8 argv. */
++extern "C" __attribute__((weak)) int psx_title_command(int, char**) { return -1; }
++
++static std::filesystem::path title_prepare_disc(const std::filesystem::path& path) {
++    if (path.empty()) return path;
++    const auto u8 = path.u8string();
++    const std::string in(u8.begin(), u8.end());
++    char out[4096] = {};
++    if (psx_title_prepare_disc(in.c_str(), out, sizeof out) && out[0])
++        return std::filesystem::u8path(out);
++    return path;
++}
++
+ static std::filesystem::path normalize_disc_path_for_launch(const std::filesystem::path& path) {
+     // Keep the resolver's mount path so a usable CUE retains its track map.
+-    return PSXRecompV4::resolve_disc_path(path).mount;
++    return PSXRecompV4::resolve_disc_path(title_prepare_disc(path)).mount;
+ }
+ 
+ static std::filesystem::path resolve_persisted_disc_path(
+@@ -7676,16 +7709,42 @@ extern "C" int psx_mod_read_local_pad_sticks(uint32_t player,
+  * disconnected. `guarded` (savestate input guard) delivers neutral buttons and
+  * sticks but still resolves presence/type. No mouse or source side effects:
+  * those are layered on top by pad_ext_resolve(). */
++#if defined(__ANDROID__)
++#include <jni.h>
++/* Android touch controller (the app's TouchOverlay): the PSX button word
++ * (active low) while the on-screen controls are shown, -1 while they are
++ * hidden (a physical controller is in use). It is P1's host pad, like the
++ * debug host layer: game input, shortcuts (Select+L3 menu) and presence. */
++static std::atomic<int> s_touch_pad_word{-1};
++static void touch_pad_push_events(int before, int after);
++extern "C" JNIEXPORT void JNICALL
++Java_io_github_michelplima_alundra_Ponte_botoes(JNIEnv*, jclass, jint word) {
++    const int now = word < 0 ? -1 : (int)(word & 0xFFFF);
++    const int before = s_touch_pad_word.exchange(now, std::memory_order_relaxed);
++    touch_pad_push_events(before < 0 ? 0xFFFF : before, now < 0 ? 0xFFFF : now);
++}
++#endif
+ /* Debug host-pad layer (set_input {"layer":"host"}): a virtual P1 gamepad. */
+ static int host_pad_layer(uint16_t* buttons, uint8_t st[4], uint8_t* lt,
+                           uint8_t* rt) {
+ #ifndef PSX_NO_DEBUG_TOOLS
+-    return debug_server_get_host_pad(buttons, st, lt, rt);
++    if (debug_server_get_host_pad(buttons, st, lt, rt)) return 1;
+ #else
+     /* Core TCP input remains available in explicitly opted-in release QA.
+      * Headless shortcut/capture checks need the same virtual controller. */
+-    return g_headless ? debug_server_get_host_pad(buttons, st, lt, rt) : 0;
++    if (g_headless && debug_server_get_host_pad(buttons, st, lt, rt)) return 1;
++#endif
++#if defined(__ANDROID__)
++    const int touch = s_touch_pad_word.load(std::memory_order_relaxed);
++    if (touch >= 0) {
++        if (buttons) *buttons = (uint16_t)touch;
++        if (st) st[0] = st[1] = st[2] = st[3] = 0x80;
++        if (lt) *lt = (touch & 0x0100) ? 0 : 255;   /* L2 held -> trigger */
++        if (rt) *rt = (touch & 0x0200) ? 0 : 255;
++        return 1;
++    }
+ #endif
++    return 0;
+ }
+ 
+ /* The host layer's PSX word expressed as the Xbox-layout SDL buttons a
+@@ -7707,6 +7766,28 @@ static const struct { int sdl; uint16_t psx; } kHostLayerButtons[] = {
+     { SDL_CONTROLLER_BUTTON_DPAD_RIGHT, PAD_RIGHT },
+ };
+ 
++#if defined(__ANDROID__) && defined(PSX_SDL3)
++/* The touch buttons as gamepad button events too: the in-game menu provider
++ * opens (Select+L3) and navigates (D-pad, Cross, Circle) from SDL gamepad
++ * events, not from the sampled pad. SDL_PushEvent is thread-safe; the game
++ * itself still reads the word through host_pad_layer. */
++static void touch_pad_push_events(int before, int after) {
++    for (const auto& b : kHostLayerButtons) {
++        const bool was = (before & b.psx) == 0, is = (after & b.psx) == 0;
++        if (was == is) continue;
++        SDL_Event e;
++        SDL_zero(e);
++        e.type = is ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
++        e.gbutton.timestamp = SDL_GetTicksNS();
++        e.gbutton.which = 0;              /* no physical device has id 0 */
++        e.gbutton.button = (Uint8)b.sdl;
++        e.gbutton.down = is;
++        SDL_PushEvent(&e);
++    }
++}
++#elif defined(__ANDROID__)
++static void touch_pad_push_events(int, int) {}
++#endif
+ static uint32_t host_layer_sdl_held(uint16_t word) {
+     uint32_t held = 0;
+     for (const auto& b : kHostLayerButtons)
+@@ -11377,6 +11458,20 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+      * old fast_boot snapshot restore; all guest timing is authentic. */
+     if (psx_bios_hle_boot_turbo_active())
+         turbo_loads_active = 1;
++    /* Memory-card scans (save/load screens): the BIOS card driver issues one
++     * sector per ~2 vblanks, so a full scan takes seconds at wall-clock pace.
++     * Run those vblanks unpaced while sector reads are moving (+ a short hold). */
++    {
++        extern volatile uint32_t g_psx_card_read_activity;
++        static uint32_t s_card_seen = 0;
++        static int s_card_hold = 0;
++        const uint32_t now_reads = g_psx_card_read_activity;
++        if (now_reads != s_card_seen) { s_card_seen = now_reads; s_card_hold = 4; }
++        else if (s_card_hold > 0) s_card_hold--;
++        if (s_card_hold > 0 && fntrace_is_game_started() && !psx_netplay_active() &&
++            !psx_selfcheck_resim_active())
++            turbo_loads_active = 1;
++    }
+     probe_turbo = turbo_loads_active;
+     turbo_loads_set_engaged(turbo_loads_active);
+ 
+@@ -13245,8 +13340,16 @@ namespace {
+     }
+ #endif
+ 
+-    int ae_disc_verify(const char* disc_path, RecompLauncherCDiscVerify* out) {
+-        if (!disc_path || !disc_path[0] || !out) return 0;
++    int ae_disc_verify(const char* disc_path_in, RecompLauncherCDiscVerify* out) {
++        if (!disc_path_in || !disc_path_in[0] || !out) return 0;
++        /* The title may derive the image it runs from the one picked (see
++         * title_prepare_disc): verify and launch that one. */
++        std::string disc_path_storage = disc_path_in;
++        if (!s_board_inputs) {
++            const auto u8 = title_prepare_disc(std::filesystem::u8path(disc_path_in)).u8string();
++            disc_path_storage.assign(u8.begin(), u8.end());
++        }
++        const char* disc_path = disc_path_storage.c_str();
+         g_launcher_disc_path = disc_path;
+         std::memset(out, 0, sizeof(*out));
+         if (s_board_inputs) {
+@@ -19592,6 +19695,14 @@ int ovl_sink(const void* ev, void*) { return g_ovl && g_ovl->event ? g_ovl->even
+ void ovl_draw(int w, int h, void*) { if (g_ovl && g_ovl->draw) g_ovl->draw(g_ovl->ctx, w, h); }
+ }  // namespace
+ 
++#if defined(__ANDROID__)
++/* The app hides its on-screen pad while the menu takes the touches. */
++extern "C" JNIEXPORT jboolean JNICALL
++Java_io_github_michelplima_alundra_Ponte_menuAberto(JNIEnv*, jclass) {
++    return g_ovl && g_ovl->is_open && g_ovl->is_open(g_ovl->ctx) ? JNI_TRUE : JNI_FALSE;
++}
++#endif
++
+ /* Main thread, once per GL context (windowed OpenGL only). */
+ #if defined(__has_include)
+ #if __has_include("recomp_ui_psx_menu.h")
+@@ -19953,7 +20064,83 @@ static const PsxRuntimeMenuHost kRuntimeMenuHost = {
+     nullptr, runtime_menu_setting_get, runtime_menu_setting_set, runtime_menu_setting_enabled,
+ };
+ 
++#if defined(__ANDROID__)
++#include <unistd.h>
++#include <pthread.h>
++#include <android/log.h>
++/* Android has no console: the runtime's stdout/stderr lines go to logcat
++ * (tag psxrecomp), the platform's equivalent of the terminal. */
++/* The app also keeps the last session's log in its data directory, so a player
++ * can send it without adb. Capped: a chatty session must not fill the storage. */
++static FILE* s_android_log = nullptr;
++static size_t s_android_log_size = 0;
++static void android_log_line(const char* line) {
++    __android_log_write(ANDROID_LOG_INFO, "psxrecomp", line);
++    if (!s_android_log || s_android_log_size > (4u << 20)) return;
++    s_android_log_size += std::strlen(line) + 1;
++    std::fprintf(s_android_log, "%s\n", line);
++    std::fflush(s_android_log);
++}
++static void* android_stdio_pump(void* fd_ptr) {
++    const int fd = (int)(intptr_t)fd_ptr;
++    char buf[1024];
++    size_t have = 0;
++    for (;;) {
++        const ssize_t n = read(fd, buf + have, sizeof buf - 1 - have);
++        if (n <= 0) break;
++        have += (size_t)n;
++        size_t start = 0;
++        for (size_t i = 0; i < have; ++i) {
++            if (buf[i] == '\n') {
++                buf[i] = 0;
++                android_log_line(buf + start);
++                start = i + 1;
++            }
++        }
++        if (start == 0 && have == sizeof buf - 1) {  /* overlong line */
++            buf[have] = 0;
++            android_log_line(buf);
++            have = 0;
++        } else if (start) {
++            std::memmove(buf, buf + start, have - start);
++            have -= start;
++        }
++    }
++    return nullptr;
++}
++static void android_stdio_to_logcat(void) {
++    if (const char* data_dir = SDL_GetAndroidExternalStoragePath())
++        s_android_log = std::fopen((std::string(data_dir) + "/alundra.log").c_str(), "wb");
++    int fds[2];
++    if (pipe(fds) != 0) return;
++    setvbuf(stdout, nullptr, _IOLBF, 0);
++    setvbuf(stderr, nullptr, _IONBF, 0);
++    dup2(fds[1], 1);
++    dup2(fds[1], 2);
++    close(fds[1]);
++    pthread_t t;
++    if (pthread_create(&t, nullptr, android_stdio_pump, (void*)(intptr_t)fds[0]) == 0)
++        pthread_detach(t);
++}
++#endif
+ int main(int argc, char** argv) {
++    {
++        const int title_rc = psx_title_command(argc, argv);
++        if (title_rc >= 0) return title_rc;
++    }
++#if defined(__ANDROID__)
++    android_stdio_to_logcat();
++    /* Android has no executable directory: the game data (game.toml, mods/,
++     * assets/, saves, settings.toml) lives in the app's external files
++     * directory. Every exe-relative lookup derives from argv[0]'s parent, so
++     * make argv[0] a name inside that directory and work from there. */
++    static std::string s_android_argv0;
++    if (const char* data_dir = SDL_GetAndroidExternalStoragePath()) {
++        (void)chdir(data_dir);
++        s_android_argv0 = std::string(data_dir) + "/alundra";
++        if (argc > 0) argv[0] = s_android_argv0.data();
++    }
++#endif
+     psx_disc_warning_set("");
+     g_main_argc = argc;
+     g_main_argv = argv;
+@@ -21148,6 +21335,10 @@ int main(int argc, char** argv) {
+          * game colors in the in-game menu. */
+         launcher_theme_load_game_overrides(
+             (exe_dir_from_argv(argv[0]) / "assets" / "theme_game.ini").string().c_str());
++#endif
++#if defined(PSX_HAS_UI_I18N)
++        /* The player's menu language (game menu: System > Language). */
++        launcher_i18n_load((exe_dir_from_argv(argv[0]) / "ui_language.txt").string().c_str());
+ #endif
+         g_lnch_settings_path = settings_path;
+         g_overlay_settings_path = settings_path;
+@@ -23725,6 +23916,10 @@ session_reboot:
+                         "cannot start.\n\nSDL_CreateWindow: ") + SDL_GetError());
+     }
+     psx_apply_window_icon(sdl_window, argv[0]);
++#if defined(__ANDROID__)
++    /* Full screen on Android hides the status and navigation bars. */
++    SDL_SetWindowFullscreen(sdl_window, true);
++#endif
+     s_capture_load_pending = false;
+     if (!psx_capture_load_state_path()) {
+         psx_capture_begin();
+diff --git a/runtime/src/mod_runtime.cpp b/runtime/src/mod_runtime.cpp
+index 62a93c5e..a01c8db6 100644
+--- a/runtime/src/mod_runtime.cpp
++++ b/runtime/src/mod_runtime.cpp
+@@ -98,6 +98,7 @@ extern "C" int fntrace_is_game_started(void);
+ uint32_t g_psx_mod_function_entry_hooks = 0;
+ uint32_t g_psx_mod_guest_functions = 0;
+ uint32_t g_psx_mod_instruction_hooks = 0;
++uint32_t g_psx_mod_instruction_filter[1024] = {};
+ /* Guest vblanks seen by the mod runtime: the plugin counters' time base. */
+ static uint64_t g_mod_vblanks = 0;
+ static void (*g_progress_hook)(void) = nullptr;
+@@ -484,6 +485,7 @@ void clear_function_entry_hooks() {
+     g_psx_mod_guest_functions = 0;
+     active_instruction_hooks().clear();
+     g_psx_mod_instruction_hooks = 0;
++    std::fill(std::begin(g_psx_mod_instruction_filter), std::end(g_psx_mod_instruction_filter), 0u);
+ }
+ 
+ void build_function_entry_hooks(const RuntimeMods& s) {
+@@ -513,6 +515,8 @@ void build_function_entry_hooks(const RuntimeMods& s) {
+     std::stable_sort(instructions.begin(), instructions.end(),
+                     [](const auto& a, const auto& b) { return a.key < b.key; });
+     g_psx_mod_instruction_hooks = (uint32_t)instructions.size();
++    for (const auto& hook : instructions)
++        g_psx_mod_instruction_filter[(hook.key >> 7) & 1023u] |= 1u << ((hook.key >> 2) & 31u);
+     for (const auto& plugin : s.plan.plugins)
+         if (auto callback = mod_pcm_callback(plugin.id))
+             pcm_hooks.push_back({callback, &plugin});
+@@ -4260,6 +4264,21 @@ extern "C" void psx_mod_tag_radial_screen_mask_quad(uint32_t primitive, float sc
+     gpu_ws_tag_radial_screen_mask_quad(primitive, scale);
+ }
+ 
++extern "C" int psx_mod_hd_glyph_define(uint16_t id, uint8_t w, uint8_t h, uint8_t draw_h,
++                                       uint8_t scale, const uint8_t* native, const uint8_t* hd) {
++    return gpu_hd_glyph_define(id, w, h, draw_h, scale, native, hd);
++}
++extern "C" void psx_mod_hd_glyph_place(uint16_t id, uint16_t texel_x, uint16_t y,
++                                       uint8_t index1, uint8_t index2, uint8_t index3) {
++    gpu_hd_glyph_place(id, texel_x, y, index1, index2, index3);
++}
++extern "C" void psx_mod_hd_glyph_clear(void) { gpu_hd_glyph_clear(); }
++extern "C" void psx_mod_tag_lit_primitive(uint32_t primitive) {
++    gpu_tag_lit_primitive(primitive);
++}
++extern "C" void psx_mod_tag_smooth_primitive(uint32_t primitive) {
++    gpu_tag_smooth_primitive(primitive);
++}
+ extern "C" void psx_mod_tag_world_primitive(uint32_t primitive, int is_world) {
+     gpu_ws_tag_world_primitive(primitive, is_world);
+ }
+diff --git a/runtime/src/presentation_gpu.inc b/runtime/src/presentation_gpu.inc
+index c5f6f930..adcf5cc5 100644
+--- a/runtime/src/presentation_gpu.inc
++++ b/runtime/src/presentation_gpu.inc
+@@ -611,7 +611,7 @@ int psx_presentation_gpu_snapshot_read_vram(uint64_t id,uint16_t *out) {
+     p_glBindBuffer(0x88EB,0);
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER,v->fbo);
+     glPixelStorei(PSXGL_PACK_ROW_LENGTH,0);glPixelStorei(GL_PACK_ALIGNMENT,2);
+-    glReadPixels(0,0,VRAM_W,VRAM_H,PSXGL_RED_INTEGER,GL_UNSIGNED_SHORT,out);
++    gl_read_px(0,0,VRAM_W,VRAM_H,PSXGL_RED_INTEGER,GL_UNSIGNED_SHORT,out);
+     pgpu_state_restore(&saved);return 1;
+ }
+ int psx_presentation_gpu_retain(uint64_t id) {
+diff --git a/runtime/src/psx_fiber.c b/runtime/src/psx_fiber.c
+index a379eca0..58520a58 100644
+--- a/runtime/src/psx_fiber.c
++++ b/runtime/src/psx_fiber.c
+@@ -1,5 +1,5 @@
+ /*
+- * psx_fiber.c — Win32-Fiber / POSIX-ucontext backends for psx_fiber.h.
++ * psx_fiber.c — Win32-Fiber / Android-arm64 / POSIX-ucontext backends for psx_fiber.h.
+  */
+ #include "psx_fiber.h"
+ 
+@@ -34,6 +34,131 @@ psx_fiber_t psx_fiber_create(size_t stack_size, psx_fiber_entry entry, void* arg
+ void psx_fiber_switch(psx_fiber_t target) { SwitchToFiber((LPVOID)target); }
+ void psx_fiber_destroy(psx_fiber_t fiber) { if (fiber) DeleteFiber((LPVOID)fiber); }
+ 
++#elif defined(__ANDROID__) && defined(__aarch64__)
++/* Android: bionic has no getcontext/makecontext/swapcontext, so the switch
++ * is a few instructions of AArch64 assembly. Only what the AAPCS64 makes the
++ * callee preserve is saved: x19-x28, the frame pointer x29, the link register
++ * x30 and the low halves of v8-v15 (d8-d15), 160 bytes on the old stack. */
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct psx_fiber_impl {
++    void*           sp;       /* saved stack pointer while suspended */
++    void*           stack;    /* NULL for the thread-fiber */
++    psx_fiber_entry entry;
++    void*           arg;
++} psx_fiber_impl;
++
++static psx_fiber_impl* s_current = NULL;
++
++/* psx_aarch64_switch(void** save_sp, void* load_sp) */
++void psx_aarch64_switch(void** save_sp, void* load_sp);
++void psx_aarch64_start(void);
++__asm__(
++    ".text\n"
++    ".p2align 4\n"
++    ".globl psx_aarch64_switch\n"
++    ".hidden psx_aarch64_switch\n"
++    ".type psx_aarch64_switch,%function\n"
++    "psx_aarch64_switch:\n"
++    "    sub  sp, sp, #160\n"
++    "    stp  x19, x20, [sp, #0]\n"
++    "    stp  x21, x22, [sp, #16]\n"
++    "    stp  x23, x24, [sp, #32]\n"
++    "    stp  x25, x26, [sp, #48]\n"
++    "    stp  x27, x28, [sp, #64]\n"
++    "    stp  x29, x30, [sp, #80]\n"
++    "    stp  d8,  d9,  [sp, #96]\n"
++    "    stp  d10, d11, [sp, #112]\n"
++    "    stp  d12, d13, [sp, #128]\n"
++    "    stp  d14, d15, [sp, #144]\n"
++    "    mov  x9, sp\n"
++    "    str  x9, [x0]\n"
++    "    mov  sp, x1\n"
++    "    ldp  x19, x20, [sp, #0]\n"
++    "    ldp  x21, x22, [sp, #16]\n"
++    "    ldp  x23, x24, [sp, #32]\n"
++    "    ldp  x25, x26, [sp, #48]\n"
++    "    ldp  x27, x28, [sp, #64]\n"
++    "    ldp  x29, x30, [sp, #80]\n"
++    "    ldp  d8,  d9,  [sp, #96]\n"
++    "    ldp  d10, d11, [sp, #112]\n"
++    "    ldp  d12, d13, [sp, #128]\n"
++    "    ldp  d14, d15, [sp, #144]\n"
++    "    add  sp, sp, #160\n"
++    "    ret\n"
++    ".size psx_aarch64_switch, .-psx_aarch64_switch\n"
++    /* First entry of a new fiber: its frame holds the fiber in x19. */
++    ".p2align 4\n"
++    ".globl psx_aarch64_start\n"
++    ".hidden psx_aarch64_start\n"
++    ".type psx_aarch64_start,%function\n"
++    "psx_aarch64_start:\n"
++    "    mov  x0, x19\n"
++    "    mov  x29, xzr\n"
++    "    bl   psx_fiber_run\n"
++    "    brk  #0\n"
++    ".size psx_aarch64_start, .-psx_aarch64_start\n");
++
++__attribute__((used, visibility("hidden"))) void psx_fiber_run(psx_fiber_impl* f)
++{
++    f->entry(f->arg);
++    /* The BIOS thread entry never returns normally (see the ucontext path). */
++    abort();
++}
++
++psx_fiber_t psx_fiber_convert_thread(void)
++{
++    if (!s_current) {
++        psx_fiber_impl* f = (psx_fiber_impl*)calloc(1, sizeof(*f));
++        if (!f) return NULL;
++        s_current = f;
++    }
++    return (psx_fiber_t)s_current;
++}
++
++psx_fiber_t psx_fiber_current(void) { return (psx_fiber_t)s_current; }
++
++psx_fiber_t psx_fiber_create(size_t stack_size, psx_fiber_entry entry, void* arg)
++{
++    if (stack_size < 65536) stack_size = 65536;
++    stack_size = (stack_size + 15u) & ~(size_t)15u;
++    psx_fiber_impl* f = (psx_fiber_impl*)calloc(1, sizeof(*f));
++    if (!f) return NULL;
++    if (posix_memalign(&f->stack, 16, stack_size) != 0) { free(f); return NULL; }
++    f->entry = entry;
++    f->arg   = arg;
++    /* An initial frame as psx_aarch64_switch leaves it: x19 = the fiber,
++     * x30 = the start stub, everything else zero. */
++    uint64_t* frame = (uint64_t*)((char*)f->stack + stack_size - 160);
++    memset(frame, 0, 160);
++    frame[0]  = (uint64_t)(uintptr_t)f;                    /* x19 */
++    frame[11] = (uint64_t)(uintptr_t)&psx_aarch64_start;   /* x30 */
++    f->sp = frame;
++    return (psx_fiber_t)f;
++}
++
++void psx_fiber_switch(psx_fiber_t target)
++{
++    psx_fiber_impl* to   = (psx_fiber_impl*)target;
++    psx_fiber_impl* from = s_current;
++    if (!to || !from || to == from) return;
++    s_current = to;
++    psx_aarch64_switch(&from->sp, to->sp);
++}
++
++void psx_fiber_destroy(psx_fiber_t fiber)
++{
++    psx_fiber_impl* f = (psx_fiber_impl*)fiber;
++    if (!f) return;
++    free(f->stack);
++    free(f);
++}
++
++#elif defined(__ANDROID__)
++#  error "psx_fiber: only arm64-v8a is supported on Android"
++
+ #else /* POSIX: ucontext */
+ 
+ #ifndef _XOPEN_SOURCE
+diff --git a/runtime/src/sio.c b/runtime/src/sio.c
+index f1110c5a..cfa9a2b7 100644
+--- a/runtime/src/sio.c
++++ b/runtime/src/sio.c
+@@ -582,6 +582,9 @@ uint32_t sio_get_seq(void) {
+     return sio_trace_seq;
+ }
+ 
++/* Memory-card sector reads; main.cpp runs card scans unpaced while it moves. */
++volatile uint32_t g_psx_card_read_activity = 0;
++
+ int sio_card_protocol_active(void) {
+     /* Active if either slot has an in-flight protocol, or the working
+      * mc_state is non-idle. */
+@@ -2162,6 +2165,7 @@ static void mc_process_byte(uint8_t tx_byte) {
+ 
+         if ((mc_cmd & MC_CMD_MASK) == 0x52) {
+             if (mc_sector < MEMCARD_SECTORS && !(mc_cmd & MC_CARD_REPLACED)) {
++                g_psx_card_read_activity++;
+                 memcard_read_sector(mc_slot, mc_sector, mc_data);
+             } else {
+                 memset(mc_data, 0xFF, 128);

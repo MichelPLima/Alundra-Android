@@ -1,0 +1,1607 @@
+diff --git a/cmake/recomp_gl.cmake b/cmake/recomp_gl.cmake
+index aafdb81..b0a2ca1 100644
+--- a/cmake/recomp_gl.cmake
++++ b/cmake/recomp_gl.cmake
+@@ -34,6 +34,11 @@ function(recomp_resolve_gl out_var)
+         set(${out_var} opengl32 PARENT_SCOPE)
+         return()
+     endif()
++    if(ANDROID)
++        # OpenGL ES 3 through EGL; SDL creates the context.
++        set(${out_var} GLESv3 EGL PARENT_SCOPE)
++        return()
++    endif()
+ 
+     find_package(OpenGL REQUIRED)
+ 
+diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
+index 5765f32..2e3ce60 100644
+--- a/src/common/backends/imgui/launcher_imgui.cpp
++++ b/src/common/backends/imgui/launcher_imgui.cpp
+@@ -18137,7 +18137,11 @@ std::string asset(const char* rel) {
+     }
+ 
+ #if defined(__ANDROID__)
++#if SDL_MAJOR_VERSION >= 3
++    const char* base = SDL_GetAndroidInternalStoragePath();
++#else
+     const char* base = SDL_AndroidGetInternalStoragePath();
++#endif
+ #else
+     const char* base = SDL_GetBasePath();
+ #endif
+diff --git a/src/common/backends/imgui/runtime_ui_imgui.cpp b/src/common/backends/imgui/runtime_ui_imgui.cpp
+index d1b9c05..5bbb08b 100644
+--- a/src/common/backends/imgui/runtime_ui_imgui.cpp
++++ b/src/common/backends/imgui/runtime_ui_imgui.cpp
+@@ -4,6 +4,7 @@
+ #include "recomp_runtime_ui_internal.h"
+ #include "launcher_theme.h"
+ #include "launcher_theme_overrides.h"
++#include "launcher_i18n.h"
+ 
+ #include "imgui.h"
+ 
+@@ -13,6 +14,9 @@
+ 
+ namespace {
+ 
++/* Menu text in the build's UI language (RECOMP_UI_LANGUAGE); English otherwise. */
++const char *tr(const char *en) { return launcher_i18n_text(en); }
++
+ ImVec4 col(const LngColor &c, float alpha = 1.0f) {
+     return ImVec4(c.r, c.g, c.b, c.a * alpha);
+ }
+@@ -24,20 +28,20 @@ ImU32 u32(const LngColor &c, float alpha = 1.0f) {
+ void value_text(RecompRuntimeUi *ui, const RecompRuntimeUiItem *item,
+                 char *out, size_t out_size) {
+     if (item->type == RECOMP_RUNTIME_UI_ACTION) {
+-        std::snprintf(out, out_size, "OPEN");
++        std::snprintf(out, out_size, "%s", tr("OPEN"));
+         return;
+     }
+     if (item->type == RECOMP_RUNTIME_UI_TEXT) {
+         char buf[128];
+         recomp_runtime_ui_current_text(ui, item, buf, sizeof(buf));
+-        std::snprintf(out, out_size, "%s", buf[0] ? buf : "(not set)");
++        std::snprintf(out, out_size, "%s", buf[0] ? buf : tr("(not set)"));
+         return;
+     }
+     int value = 0;
+     if (!recomp_runtime_ui_current_value(ui, item, &value)) {
+-        std::snprintf(out, out_size, "Unavailable");
++        std::snprintf(out, out_size, "%s", tr("Unavailable"));
+     } else if (item->type == RECOMP_RUNTIME_UI_BOOL) {
+-        std::snprintf(out, out_size, "%s", value ? "On" : "Off");
++        std::snprintf(out, out_size, "%s", tr(value ? "On" : "Off"));
+     } else if (item->type == RECOMP_RUNTIME_UI_CHOICE && item->choices) {
+         size_t index = item->choice_count;
+         if (item->choice_values) {
+@@ -48,9 +52,9 @@ void value_text(RecompRuntimeUi *ui, const RecompRuntimeUiItem *item,
+             index = static_cast<size_t>(value - item->minimum);
+         }
+         if (index < item->choice_count)
+-            std::snprintf(out, out_size, "%s", item->choices[index]);
++            std::snprintf(out, out_size, "%s", tr(item->choices[index]));
+         else
+-            std::snprintf(out, out_size, "Unavailable");
++            std::snprintf(out, out_size, "%s", tr("Unavailable"));
+     } else if (item->key &&
+                std::strcmp(item->key,
+                            RECOMP_RUNTIME_UI_KEY_GYRO_SENSITIVITY) == 0) {
+@@ -66,7 +70,7 @@ void draw_sections(RecompRuntimeUi *ui, const LauncherTheme &theme,
+     for (size_t index = 0; index < ui->section_count; ++index) {
+         ImGui::PushID(static_cast<int>(index));
+         const bool selected = index == ui->section_index;
+-        const bool clicked = ImGui::Selectable(ui->sections[index], selected, 0,
++        const bool clicked = ImGui::Selectable(tr(ui->sections[index]), selected, 0,
+                                                ImVec2(0.0f, theme.row_height));
+         if ((clicked || ImGui::IsItemHovered()) &&
+             (index != ui->section_index || (clicked && enter_on_click))) {
+@@ -117,7 +121,7 @@ void draw_items(RecompRuntimeUi *ui, const LauncherTheme &theme,
+             ImGui::PushID(static_cast<int>(index));
+             const bool selected = ui->in_section && index == ui->row_index;
+             char label[112];
+-            std::snprintf(label, sizeof(label), "%s  >", folder);
++            std::snprintf(label, sizeof(label), "%s  >", tr(folder));
+             if (ImGui::Selectable(label, selected, 0,
+                                   ImVec2(0.0f, theme.row_height))) {
+                 ui->row_index = index;
+@@ -148,10 +152,14 @@ void draw_items(RecompRuntimeUi *ui, const LauncherTheme &theme,
+         const ImVec2 start = ImGui::GetCursorScreenPos();
+         /* A description wraps inside the row; the row grows by its extra lines. */
+         const bool has_desc = item->description && item->description[0];
++        char desc_buf[640];
++        const char *desc = has_desc
++            ? launcher_i18n_text_into(item->description, desc_buf, sizeof desc_buf)
++            : "";
+         const float desc_wrap_w =
+             std::max(1.0f, ImGui::GetContentRegionAvail().x - theme.spacing_md * 2.0f);
+         const float desc_extra_h =
+-            has_desc ? std::max(0.0f, ImGui::CalcTextSize(item->description, nullptr, false,
++            has_desc ? std::max(0.0f, ImGui::CalcTextSize(desc, nullptr, false,
+                                                           desc_wrap_w).y -
+                                           ImGui::GetTextLineHeight())
+                      : 0.0f;
+@@ -191,7 +199,7 @@ void draw_items(RecompRuntimeUi *ui, const LauncherTheme &theme,
+                                       enabled ? 1.0f : 0.65f);
+         draw->AddText(ImVec2(start.x + theme.spacing_md,
+                             start.y + theme.spacing_sm),
+-                      label_color, item->label ? item->label : "");
++                      label_color, item->label ? tr(item->label) : "");
+         const bool stepped_value = item->type == RECOMP_RUNTIME_UI_INT;
+         const bool editing_this = item->type == RECOMP_RUNTIME_UI_TEXT &&
+                                   ui->editing_text && selected;
+@@ -209,7 +217,7 @@ void draw_items(RecompRuntimeUi *ui, const LauncherTheme &theme,
+                           ImVec2(start.x + theme.spacing_md,
+                                  start.y + theme.spacing_sm +
+                                      ImGui::GetTextLineHeight() + 2.0f * desktop_scale),
+-                          u32(theme.text_muted), item->description, nullptr,
++                          u32(theme.text_muted), desc, nullptr,
+                           desc_wrap_w);
+         }
+         if (editing_this && enabled) {
+@@ -332,12 +340,12 @@ void draw_toast(RecompRuntimeUi *ui, const LauncherTheme &theme) {
+     if (ImGui::Begin("##recomp-runtime-ui-toast", nullptr, flags)) {
+         if (ui->toast_title[0]) {
+             ImGui::PushStyleColor(ImGuiCol_Text, col(theme.accent2));
+-            ImGui::TextUnformatted(ui->toast_title);
++            ImGui::TextUnformatted(tr(ui->toast_title));
+             ImGui::PopStyleColor();
+         }
+         if (ui->toast_body[0]) {
+             if (ui->toast_title[0]) ImGui::Separator();
+-            ImGui::TextUnformatted(ui->toast_body);
++            ImGui::TextUnformatted(tr(ui->toast_body));
+         }
+     }
+     ImGui::End();
+@@ -430,7 +438,7 @@ extern "C" void recomp_runtime_ui_render_imgui(RecompRuntimeUi *ui) {
+             ImGui::SetWindowFontScale(std::max(1.0f, desktop_scale / host_scale));
+         }
+         ImGui::PushStyleColor(ImGuiCol_Text, col(theme.accent2));
+-        ImGui::TextUnformatted(ui->config.title ? ui->config.title : "Settings");
++        ImGui::TextUnformatted(tr(ui->config.title ? ui->config.title : "Settings"));
+         ImGui::PopStyleColor();
+         if (ui->config.subtitle && ui->config.subtitle[0]) {
+             ImGui::SameLine();
+@@ -444,7 +452,7 @@ extern "C" void recomp_runtime_ui_render_imgui(RecompRuntimeUi *ui) {
+         const float close_h = touch_friendly
+             ? std::max(ImGui::GetFrameHeight(), theme.row_height * 0.82f)
+             : 0.0f;
+-        const char *close_label = "Resume";
++        const char *close_label = tr("Resume");
+         const float available_w = ImGui::GetContentRegionAvail().x;
+         const float wanted_close_w = touch_friendly
+             ? std::max(320.0f, ImGui::CalcTextSize(close_label).x + theme.spacing_lg * 2.0f)
+@@ -453,16 +461,16 @@ extern "C" void recomp_runtime_ui_render_imgui(RecompRuntimeUi *ui) {
+         const float text_w = std::max(1.0f, available_w - close_w - ImGui::GetStyle().ItemSpacing.x);
+         char hint[384];
+         if (touch_friendly) {
+-            std::snprintf(hint, sizeof hint, "Tap a section or setting");
++            std::snprintf(hint, sizeof hint, "%s", tr("Tap a section or setting"));
+         } else {
+-            std::snprintf(hint, sizeof hint, "%s  Select    %s  Back    D-pad / Arrows  Navigate",
+-                ui->config.accept_label ? ui->config.accept_label : "Select",
+-                ui->config.back_label ? ui->config.back_label : "Back");
++            std::snprintf(hint, sizeof hint, tr("%s  Select    %s  Back    D-pad / Arrows  Navigate"),
++                tr(ui->config.accept_label ? ui->config.accept_label : "Select"),
++                tr(ui->config.back_label ? ui->config.back_label : "Back"));
+         }
+         float text_h = ImGui::CalcTextSize(hint, nullptr, false, text_w).y;
+         if (ui->status_frames)
+             text_h += ImGui::GetStyle().ItemSpacing.y +
+-                      ImGui::CalcTextSize(ui->status, nullptr, false, text_w).y;
++                      ImGui::CalcTextSize(tr(ui->status), nullptr, false, text_w).y;
+         const float footer_content_h = std::max(text_h,
+             touch_friendly ? close_h : ImGui::GetFrameHeight());
+         const float footer_h = footer_content_h + theme.spacing_lg + 2.0f;
+@@ -479,11 +487,11 @@ extern "C" void recomp_runtime_ui_render_imgui(RecompRuntimeUi *ui) {
+             char page_title[256];
+             recomp_runtime_ui_page_title(ui, page_title, sizeof(page_title));
+             if (ui->page[0]) {
+-                if (ImGui::SmallButton("< Back")) recomp_runtime_ui_leave_folder(ui);
++                if (ImGui::SmallButton(tr("< Back"))) recomp_runtime_ui_leave_folder(ui);
+                 ImGui::SameLine();
+             }
+             ImGui::PushStyleColor(ImGuiCol_Text, col(theme.accent2));
+-            ImGui::TextUnformatted(page_title);
++            ImGui::TextUnformatted(tr(page_title));
+             ImGui::PopStyleColor();
+             ImGui::Separator();
+             draw_items(ui, theme, touch_friendly, desktop_scale);
+@@ -491,13 +499,13 @@ extern "C" void recomp_runtime_ui_render_imgui(RecompRuntimeUi *ui) {
+         } else {
+             ImGui::BeginChild("##content", ImVec2(0.0f, content_h), true);
+             if (ui->in_section) {
+-                if (ImGui::SmallButton("< Back") &&
++                if (ImGui::SmallButton(tr("< Back")) &&
+                     !recomp_runtime_ui_leave_folder(ui))
+                     recomp_runtime_ui_leave_section(ui);
+                 ImGui::SameLine();
+                 char page_title[256];
+                 recomp_runtime_ui_page_title(ui, page_title, sizeof(page_title));
+-                ImGui::TextUnformatted(page_title);
++                ImGui::TextUnformatted(tr(page_title));
+                 ImGui::Separator();
+                 draw_items(ui, theme, touch_friendly, desktop_scale);
+             } else {
+@@ -514,7 +522,7 @@ extern "C" void recomp_runtime_ui_render_imgui(RecompRuntimeUi *ui) {
+         ImGui::TextDisabled("%s", hint);
+         if (ui->status_frames) {
+             ImGui::PushStyleColor(ImGuiCol_Text, col(theme.accent2));
+-            ImGui::TextUnformatted(ui->status);
++            ImGui::TextUnformatted(tr(ui->status));
+             ImGui::PopStyleColor();
+             recomp_runtime_ui_advance_status(ui, ImGui::GetIO().DeltaTime * 60.0f);
+         }
+diff --git a/src/common/launcher_i18n.cpp b/src/common/launcher_i18n.cpp
+index 2ce8154..084832d 100644
+--- a/src/common/launcher_i18n.cpp
++++ b/src/common/launcher_i18n.cpp
+@@ -1,6 +1,9 @@
+ #include "launcher_i18n.h"
+ 
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <string>
+ 
+ #ifndef RECOMP_UI_LANGUAGE
+ #define RECOMP_UI_LANGUAGE "en"
+@@ -214,6 +217,12 @@ static const LauncherI18nEntry kItalian[] = {
+     {"No patch selected", "Nessuna patch selezionata"},
+ };
+ 
++#include "launcher_i18n_ptbr.inc"
++#include "launcher_i18n_es.inc"
++#include "launcher_i18n_en.inc"
++
++#define COUNT_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
++
+ static const char* lookup(const LauncherI18nEntry* entries, int count,
+                           const char* english) {
+     if (!english) return "";
+@@ -224,21 +233,98 @@ static const char* lookup(const LauncherI18nEntry* entries, int count,
+     return english;
+ }
+ 
++/* The UI language: the build's RECOMP_UI_LANGUAGE until the player picks one
++ * (launcher_i18n_set_language, kept in the file given to launcher_i18n_load). */
++static std::string& current_language() {
++    static std::string language = RECOMP_UI_LANGUAGE;
++    return language;
++}
++static std::string& setting_path() {
++    static std::string path;
++    return path;
++}
++
++static bool is_lang(const char* language, const char* a, const char* b) {
++    return language && (std::strcmp(language, a) == 0 || std::strcmp(language, b) == 0);
++}
++
+ const char* launcher_i18n_language(void) {
+-    return RECOMP_UI_LANGUAGE;
++    return current_language().c_str();
++}
++
++const char* launcher_i18n_normalize(const char* code) {
++    if (!code || !code[0]) return "en";
++    if (!std::strncmp(code, "pt", 2)) return "pt-BR";
++    if (!std::strncmp(code, "es", 2)) return "es";
++    if (!std::strncmp(code, "it", 2)) return "it";
++    return "en";
++}
++
++void launcher_i18n_set_language(const char* code) {
++    current_language() = launcher_i18n_normalize(code);
++    if (setting_path().empty()) return;
++    if (FILE* f = std::fopen(setting_path().c_str(), "wb")) {
++        std::fprintf(f, "%s\n", current_language().c_str());
++        std::fclose(f);
++    }
++}
++
++void launcher_i18n_load(const char* path) {
++    setting_path() = path ? path : "";
++    if (const char* env = std::getenv("RECOMP_UI_LANGUAGE")) {
++        if (env[0]) { current_language() = launcher_i18n_normalize(env); return; }
++    }
++    if (!path) return;
++    if (FILE* f = std::fopen(path, "rb")) {
++        char line[32] = "";
++        if (std::fgets(line, sizeof line, f)) {
++            line[std::strcspn(line, "\r\n \t")] = 0;
++            if (line[0]) current_language() = launcher_i18n_normalize(line);
++        }
++        std::fclose(f);
++    }
+ }
+ 
+ const char* launcher_i18n_text(const char* english) {
+     const char* language = launcher_i18n_language();
+-    if (!language || language[0] == '\0' ||
+-        std::strcmp(language, "en") == 0 ||
+-        std::strcmp(language, "en-US") == 0) {
+-        return english ? english : "";
+-    }
+-    if (std::strcmp(language, "it") == 0 ||
+-        std::strcmp(language, "it-IT") == 0) {
+-        return lookup(kItalian, (int)(sizeof(kItalian) / sizeof(kItalian[0])),
+-                      english);
++    if (!english) return "";
++    if (is_lang(language, "it", "it-IT"))
++        return lookup(kItalian, COUNT_OF(kItalian), english);
++    if (is_lang(language, "pt-BR", "pt"))
++        return lookup(kPortugueseBR, COUNT_OF(kPortugueseBR), english);
++    if (is_lang(language, "es", "es-ES"))
++        return lookup(kSpanish, COUNT_OF(kSpanish), english);
++    if (is_lang(language, "en", "en-US"))
++        return lookup(kEnglish, COUNT_OF(kEnglish), english);
++    return english;
++}
++
++const char* launcher_i18n_text_into(const char* english, char* buf, size_t size) {
++    const char* exact = launcher_i18n_text(english);
++    if (!english || exact != english || !buf || size == 0) return exact;
++    const char* language = launcher_i18n_language();
++    const LauncherI18nEntry* suffixes = nullptr;
++    int n = 0;
++    if (is_lang(language, "pt-BR", "pt")) { suffixes = kPortugueseBRSuffixes; n = COUNT_OF(kPortugueseBRSuffixes); }
++    else if (is_lang(language, "es", "es-ES")) { suffixes = kSpanishSuffixes; n = COUNT_OF(kSpanishSuffixes); }
++    /* A description with a known sentence appended (the menu's mod rows):
++     * translate both parts. In English the head may still be pt-BR text
++     * (the Saiyuki mods' manifests) and the sentence stays as it is. */
++    static const LauncherI18nEntry kSame[] = {
++        {" Applies with a quick restart when the menu closes; unsaved progress is lost.",
++         " Applies with a quick restart when the menu closes; unsaved progress is lost."},
++    };
++    if (!suffixes) { suffixes = kSame; n = COUNT_OF(kSame); }
++    const size_t len = std::strlen(english);
++    for (int i = 0; i < n; ++i) {
++        const size_t sl = std::strlen(suffixes[i].english);
++        if (len <= sl || std::strcmp(english + len - sl, suffixes[i].english) != 0) continue;
++        std::string head(english, len - sl);
++        const char* head_tr = launcher_i18n_text(head.c_str());
++        if (head_tr == head.c_str() && suffixes == kSame) return english;
++        std::snprintf(buf, size, "%s%s", head_tr == head.c_str() ? head.c_str() : head_tr,
++                      suffixes[i].localized);
++        return buf;
+     }
+-    return english ? english : "";
++    return english;
+ }
+diff --git a/src/common/launcher_i18n.h b/src/common/launcher_i18n.h
+index 4f8c2f1..ea4f6dd 100644
+--- a/src/common/launcher_i18n.h
++++ b/src/common/launcher_i18n.h
+@@ -1,4 +1,14 @@
+ #pragma once
+ 
+ const char* launcher_i18n_language(void);
++/* Runtime language: "pt-BR", "en", "es" (or "it"). load reads the saved choice
++ * (a one-line file; the RECOMP_UI_LANGUAGE environment variable wins) and
++ * remembers the file for set_language, which saves the new choice there. */
++void launcher_i18n_load(const char* path);
++void launcher_i18n_set_language(const char* code);
++const char* launcher_i18n_normalize(const char* code);
+ const char* launcher_i18n_text(const char* english);
++#include <stddef.h>
++/* As launcher_i18n_text, and also a text with a known sentence appended
++ * (written into buf). Returns english, a table entry or buf. */
++const char* launcher_i18n_text_into(const char* english, char* buf, size_t size);
+diff --git a/src/common/launcher_i18n_en.inc b/src/common/launcher_i18n_en.inc
+new file mode 100644
+index 0000000..090190b
+--- /dev/null
++++ b/src/common/launcher_i18n_en.inc
+@@ -0,0 +1,16 @@
++/* English (en): the menu is written in English; this table only covers the
++ * Saiyuki mods' pt-BR manifest text. */
++static const LauncherI18nEntry kEnglish[] = {
++    {"Tela larga: mostra mais do mapa nas laterais sem esticar personagens nem HUD.", "Wide screen: shows more of the map at the sides without stretching characters or the HUD."},
++    {"Quadro intermediário real a cada quadro do jogo (de 30 para 60 fps) quando a câmera se move. A lógica do jogo continua igual.", "A real in-between frame for every game frame (30 to 60 fps) while the camera moves. Game logic stays the same."},
++    {"HUD nas bordas", "Edge HUD"},
++    {"Em tela larga, o painel de status e os menus de batalha vão para os cantos da tela e liberam o centro do mapa.", "In wide screen, the status panel and battle menus move to the screen corners and free the center of the map."},
++    {"HUD suave", "Smooth HUD"},
++    {"Suaviza as letras, números, ícones e molduras do HUD, dos menus e dos diálogos (filtro xBR), sem mexer no mapa nem nos personagens.", "Smooths the letters, numbers, icons and frames of the HUD, menus and dialogue (xBR filter), without touching the map or characters."},
++    {"Iluminação", "Lighting"},
++    {"Luz de remaster no cenário: relevo nas texturas, sombras de contato nos cantos, sol quente e sombras frias, cores mais vivas, brilho suave e vinheta.", "Remaster lighting on the scenery: texture relief, contact shadows in corners, warm sun and cool shadows, richer colors, soft glow and vignette."},
++    {"Texto em HD", "HD Text"},
++    {"Redesenha em alta resolução as letras dos diálogos, menus, nomes e descrições. Funciona junto com \"Texturas em HD\", no renderizador OpenGL.", "Redraws the letters of dialogue, menus, names and descriptions in high resolution. Works together with \"HD textures\" on the OpenGL renderer."},
++    {"Texturas em HD", "HD textures"},
++    {"Cenário (chão, pedras, madeira, árvores) ampliado 4x com IA. HUD redesenhado em alta resolução. Precisa do renderizador OpenGL.", "Scenery (ground, rocks, wood, trees) upscaled 4x with AI. HUD redrawn in high resolution. Needs the OpenGL renderer."},
++};
+diff --git a/src/common/launcher_i18n_es.inc b/src/common/launcher_i18n_es.inc
+new file mode 100644
+index 0000000..3d9b32a
+--- /dev/null
++++ b/src/common/launcher_i18n_es.inc
+@@ -0,0 +1,407 @@
++/* Spanish (es): same keys as the pt-BR table, plus the Saiyuki mods' pt-BR
++ * manifest text (names and the menu's cut of their descriptions). */
++static const LauncherI18nEntry kSpanish[] = {
++    {"Game menu", "Menú del juego"},
++    {"Settings", "Configuración"},
++    {"Resume", "Volver al juego"},
++    {"< Back", "< Volver"},
++    {"OPEN", "ABRIR"},
++    {"On", "Activado"},
++    {"Off", "Desactivado"},
++    {"Unavailable", "No disponible"},
++    {"(not set)", "(sin definir)"},
++    {"Tap a section or setting", "Toca una sección u opción"},
++    {"%s  Select    %s  Back    D-pad / Arrows  Navigate", "%s  Elegir    %s  Volver    Cruceta / Flechas  Navegar"},
++    {"Enter / Cross", "Enter / X"},
++    {"Esc / Circle", "Esc / Círculo"},
++    {"Select", "Elegir"},
++    {"Back", "Volver"},
++    {"Display", "Pantalla"},
++    {"Audio", "Audio"},
++    {"System", "Sistema"},
++    {"Graphics", "Gráficos"},
++    {"Input", "Controles"},
++    {"Mods", "Mods"},
++    {"Disc", "Disco"},
++    {"Applied", "Aplicado"},
++    {"Done", "Hecho"},
++    {"Saved", "Guardado"},
++    {"Press again to confirm", "Pulsa otra vez para confirmar"},
++    {"Applies after the match", "Se aplica después de la partida"},
++    {"Applies with a quick restart when you close the menu", "Se aplica con un reinicio rápido al cerrar el menú"},
++    {"Unavailable online", "No disponible en línea"},
++    {"Restart is unavailable online.", "Reiniciar no está disponible en línea."},
++    {"Press again to restart the game. Unsaved progress is lost.", "Pulsa otra vez para reiniciar el juego. Se pierde el progreso no guardado."},
++    {"Restart is unavailable in this game mode.", "Reiniciar no está disponible en este modo de juego."},
++    {"Disc changes are unavailable in this game mode.", "El cambio de disco no está disponible en este modo de juego."},
++    {"That disc could not be inserted.", "No se pudo insertar ese disco."},
++    {"Online: the game keeps running", "En línea: el juego sigue corriendo"},
++    {"Fullscreen", "Pantalla completa"},
++    {"Choose windowed or fullscreen output.", "Elige entre ventana y pantalla completa."},
++    {"Windowed", "Ventana"},
++    {"Borderless", "Sin bordes"},
++    {"Exclusive", "Exclusiva"},
++    {"Window scale", "Escala de ventana"},
++    {"Resize the window in native-size steps.", "Cambia el tamaño de la ventana en múltiplos del tamaño original."},
++    {"View mode", "Modo de vista"},
++    {"Native, fixed widescreen, or live window aspect.", "Original, panorámica fija o proporción de la ventana."},
++    {"Native", "Original"},
++    {"Adaptive", "Adaptativo"},
++    {"Edge HUD", "HUD en los bordes"},
++    {"Anchor status groups to widescreen edges.", "Fija los paneles de estado a los bordes de la pantalla panorámica."},
++    {"Game dimming", "Oscurecer el juego"},
++    {"How dark the game gets behind a menu.", "Cuánto se oscurece el juego detrás de un menú."},
++    {"Menu opacity", "Opacidad del menú"},
++    {"How solid the menus' backgrounds are.", "Qué tan sólido es el fondo de los menús."},
++    {"Integer scaling", "Escala entera"},
++    {"Snap output to whole native-pixel multiples.", "Ajusta la imagen a múltiplos enteros de los píxeles originales."},
++    {"Linear filter", "Filtro lineal"},
++    {"Smooth the final game image.", "Suaviza la imagen final del juego."},
++    {"Texture filtering", "Filtrado de texturas"},
++    {"Choose nearest or linear sampling.", "Elige muestreo pixelado o lineal."},
++    {"Nearest", "Pixelado"},
++    {"Linear", "Lineal"},
++    {"Bilinear", "Bilineal"},
++    {"Sharp", "Nítido"},
++    {"Bicubic", "Bicúbico"},
++    {"FMV filtering", "Filtrado de vídeos"},
++    {"Choose how full-motion video is scaled up.", "Elige cómo se amplían los vídeos (FMV)."},
++    {"Resolution scale", "Escala de resolución"},
++    {"Set the internal rendering resolution.", "Define la resolución interna de renderizado."},
++    {"Color correction", "Corrección de color"},
++    {"LCD ghosting", "Estela de LCD"},
++    {"Volume", "Volumen"},
++    {"Enable or mute game audio output.", "Activa o silencia el audio del juego."},
++    {"Set the in-game mixer volume.", "Define el volumen del mezclador del juego."},
++    {"Resume game", "Volver al juego"},
++    {"Close settings and return to the game.", "Cierra el menú y vuelve al juego."},
++    {"State slot", "Ranura de estado"},
++    {"The slot Save state and Load state use.", "La ranura que usan Guardar estado y Cargar estado."},
++    {"Save state", "Guardar estado"},
++    {"Save the current state.", "Guarda el estado actual."},
++    {"Load state", "Cargar estado"},
++    {"Load the current state slot.", "Carga el estado de la ranura actual."},
++    {"Pause in menu", "Pausar en el menú"},
++    {"Hold the game while a menu is open.", "Pausa el juego mientras un menú está abierto."},
++    {"Reset game", "Reiniciar la consola"},
++    {"Reset the emulated machine.", "Reinicia la máquina emulada."},
++    {"Return to launcher", "Volver al launcher"},
++    {"Close the game, open the launcher. Press twice.", "Cierra el juego y abre el launcher. Pulsa dos veces."},
++    {"Press again for the launcher", "Pulsa otra vez para ir al launcher"},
++    {"Quit game", "Salir del juego"},
++    {"Close the game. Press twice.", "Cierra el juego. Pulsa dos veces."},
++    {"Press again to quit", "Pulsa otra vez para salir"},
++    {"Renderer", "Renderizador"},
++    {"Applies with a restart when the menu closes.", "Se aplica con un reinicio al cerrar el menú."},
++    {"Render thread", "Hilo de renderizado"},
++    {"Use a second CPU thread for OpenGL; restarts when this menu closes.", "Usa un segundo hilo de la CPU para OpenGL; reinicia al cerrar el menú."},
++    {"Present thread", "Hilo de presentación"},
++    {"Present OpenGL frames on another thread. Requires Render thread; restarts when this menu closes.", "Presenta los fotogramas OpenGL en otro hilo. Requiere Hilo de renderizado; reinicia al cerrar el menú."},
++    {"VSync", "VSync"},
++    {"Driver synchronization and variable-refresh presentation.", "Sincronización del controlador y frecuencia variable."},
++    {"Selected disc", "Disco elegido"},
++    {"Choose a disc, then Insert disc and resume.", "Elige un disco y luego Insertar disco y continuar."},
++    {"Insert disc and resume", "Insertar disco y continuar"},
++    {"Change the disc while the game keeps running.", "Cambia el disco con el juego en marcha."},
++    {"Port 1", "Puerto 1"},
++    {"Port 2", "Puerto 2"},
++    {"1x (Native)", "1x (Original)"},
++    {"FXAA (high quality)", "FXAA (alta calidad)"},
++    {"Game default", "Predeterminado del juego"},
++    {"Smooth", "Suave"},
++    {"Off (true colour)", "Desactivado (color real)"},
++    {"Console", "Consola"},
++    {"Fine", "Fino"},
++    {"Reinsert current disc", "Reinsertar el disco actual"},
++    {"Open and close the lid with the same disc.", "Abre y cierra la tapa con el mismo disco."},
++    {"Controller 1 port", "Puerto del mando 1"},
++    {"Move controller 1 to console port 2 or back, as if the plug were moved. Some games ask for it.", "Mueve el mando 1 al puerto 2 de la consola y de vuelta, como si cambiaras el enchufe. Algunos juegos lo piden."},
++    {"Restart game", "Reiniciar el juego"},
++    {"Reset the console: the game starts again from its boot screen. Unsaved progress is lost.", "Reinicia la consola: el juego vuelve a la pantalla inicial. Se pierde el progreso no guardado."},
++    {"Internal resolution", "Resolución interna"},
++    {"Render the 3D picture at a higher scale. Higher is sharper and uses more GPU.", "Renderiza el 3D a mayor escala. Cuanto más alto, más nítido y más carga para la GPU."},
++    {"PGXP precision", "Precisión PGXP"},
++    {"Steadier 3D: polygons stop wobbling and textures stop warping. Applies with a quick restart.", "3D más estable: los polígonos dejan de temblar y las texturas de deformarse. Se aplica con un reinicio rápido."},
++    {"Antialiasing", "Antialiasing"},
++    {"Smooth jagged edges of the finished picture.", "Suaviza los bordes dentados de la imagen final."},
++    {"CRT filter", "Filtro CRT"},
++    {"A period TV look (colour and scanlines). Applies with a quick restart.", "Aspecto de televisor antiguo (color y líneas). Se aplica con un reinicio rápido."},
++    {"Scanlines", "Líneas de escaneo"},
++    {"Dark gaps between display lines, like a CRT. Uses the CRT filter.", "Franjas oscuras entre las líneas de la pantalla, como en un CRT. Usa el filtro CRT."},
++    {"Smoothing", "Suavizado"},
++    {"How the picture is scaled to the window: Smooth blends pixels, Sharp keeps hard edges.", "Cómo se amplía la imagen a la ventana: Suave mezcla los píxeles, Nítido mantiene los bordes."},
++    {"Nearest is the console's look; Bilinear softens; xBR rounds pixel-art edges.", "Pixelado es el aspecto de la consola; Bilineal suaviza; xBR redondea los bordes del pixel art."},
++    {"Dithering", "Tramado"},
++    {"The console's dither pattern. Off shows true colour; Fine dithers at the internal resolution.", "El tramado de la consola. Desactivado muestra el color real; Fino trama a la resolución interna."},
++    {"HD Texture Packs", "Paquetes de texturas HD"},
++    {"Disabled by default. Install PNG/JPEG/WebP artwork in replacements, or enable Dump textures to collect originals.", "Desactivado por defecto. Instala imágenes PNG/JPEG/WebP en replacements o activa Dump textures para extraer las originales."},
++    {"TCP Debug Server", "Servidor de depuración TCP"},
++    {"Allow local tools such as Archipelago to read and write game memory. Listens on localhost (127.0.0.1), port 4370 by default.", "Permite que herramientas locales, como Archipelago, lean y escriban la memoria del juego. Escucha en localhost (127.0.0.1), puerto 4370 por defecto."},
++    {"Playable Replays (Single Player)", "Repeticiones jugables (un jugador)"},
++    {"Enabled by default. Saves a playable .psxrpl file in saves/replays when you quit normally. Applies on the next launch.", "Activado por defecto. Guarda un archivo .psxrpl jugable en saves/replays al salir normalmente. Se aplica en el próximo inicio."},
++    {"Bezel Artwork", "Marco"},
++    {"Disabled by default. Select an image file to draw behind the game image whenever the selected aspect ratio leaves side or top/bottom margins.", "Desactivado por defecto. Elige una imagen para dibujar detrás del juego cuando la proporción deje márgenes laterales o arriba y abajo."},
++    {"Input Recording", "Grabación de entradas"},
++    {"Records inputs and diagnostic information. Your saved choice is remembered.", "Graba las entradas e información de diagnóstico. Tu elección queda guardada."},
++    {"Input Display", "Mostrar entradas"},
++    {"Shows accepted controller input and the frame counter.", "Muestra los botones aceptados del mando y el contador de fotogramas."},
++    {"CD Speed", "Velocidad del CD"},
++    {"8 MB Main RAM", "RAM principal de 8 MB"},
++    {"Interface language of these menus. The game's own text does not change.", "Idioma de estos menús. El texto del juego no cambia."},
++    {"Assist Tools", "Herramientas de ayuda"},
++    {"Credits", "Créditos"},
++    {"Set player name", "Definir nombre del jugador"},
++    {"Install", "Instalar"},
++    {"Install Mod Package", "Instalar paquete de mod"},
++    {"Package installed. Changes apply when you press PLAY.", "Paquete instalado. Los cambios se aplican al pulsar JUGAR."},
++    {"Disable all", "Desactivar todo"},
++    {"Disable every installed mod feature", "Desactiva todas las funciones de mod instaladas"},
++    {"Search features, groups, packages...", "Buscar funciones, grupos, paquetes..."},
++    {"General", "General"},
++    {"No matching features.", "No hay funciones que coincidan."},
++    {"No mod features installed.", "No hay funciones de mod instaladas."},
++    {"Disable", "Desactivar"},
++    {"Enable", "Activar"},
++    {"From", "De"},
++    {"Source: ", "Origen: "},
++    {"Project page", "Página del proyecto"},
++    {"3D camera controls", "Controles de cámara 3D"},
++    {"This mod adds live camera input. Review the current right-stick and keyboard bindings before playing.", "Este mod añade control de cámara en tiempo real. Revisa los controles del stick derecho y del teclado antes de jugar."},
++    {"Enable this feature to expose its camera bindings on the Controller page.", "Activa esta función para mostrar los controles de cámara en la página Mando."},
++    {"Review Camera Bindings", "Revisar controles de cámara"},
++    {"Files", "Archivos"},
++    {"(optional)", "(opcional)"},
++    {"Not selected", "Sin elegir"},
++    {"Change folder", "Cambiar carpeta"},
++    {"Change file", "Cambiar archivo"},
++    {"Select folder", "Elegir carpeta"},
++    {"Select file", "Elegir archivo"},
++    {"Configuration", "Configuración"},
++    {"Install or select a feature to configure it.", "Instala o elige una función para configurarla."},
++    {"Skip launcher on boot", "Saltar el launcher al iniciar"},
++    {"Record replay", "Grabar repetición"},
++    {"Record this session's inputs to a replay file.", "Graba las entradas de esta sesión en un archivo de repetición."},
++    {"Restore Defaults", "Restaurar valores"},
++    {"Host Lobby", "Crear sala"},
++    {"Network Settings", "Configuración de red"},
++    {"Refresh", "Actualizar"},
++    {"Join Direct", "Unirse directo"},
++    {"Automatch", "Partida rápida"},
++    {"Queued", "En cola"},
++    {"Actions##np_footer", "Acciones##np_footer"},
++    {"Browse For", "Buscar"},
++    {"Browse", "Buscar"},
++    {"New", "Nuevo"},
++    {"Configure", "Configurar"},
++    {"Enabled", "Activado"},
++    {"connected", "conectado"},
++    {"not assigned", "sin asignar"},
++    {"PLAY", "JUGAR"},
++    {"ROM", "ROM"},
++    {"Memory Card", "Memory card"},
++    {"Serial", "Serie"},
++    {"Region", "Región"},
++    {"ISO header", "Cabecera ISO"},
++    {"File", "Archivo"},
++    {"Tracks", "Pistas"},
++    {"OK", "OK"},
++    {"Mismatch", "No coincide"},
++    {"Disc Selection", "Elección de disco"},
++    {"No disc selected", "Ningún disco elegido"},
++    {"Disc verified", "Disco verificado"},
++    {"Disc verified (warnings)", "Disco verificado (avisos)"},
++    {"Disc verification failed", "Falló la verificación del disco"},
++    {"Disc not recognized", "Disco no reconocido"},
++    {"Copy details", "Copiar detalles"},
++    {"Copy this file's checksums and the required ROM", "Copia los checksums de este archivo y la ROM requerida"},
++    {"Skip (Play Unpatched)", "Saltar (jugar sin parche)"},
++    {"Patch ROM", "Parchear ROM"},
++    {"Insert...", "Insertar..."},
++    {"Browse save...", "Buscar partida..."},
++    {"None", "Ninguno"},
++    {"Keyboard + Mouse", "Teclado + ratón"},
++    {"Keyboard", "Teclado"},
++    {"Controller", "Mando"},
++    {"(disconnected)", "(desconectado)"},
++    {"(no gamepad connected)", "(ningún mando conectado)"},
++    {"PLAYER", "JUGADOR"},
++    {"Player", "Jugador"},
++    {"Card", "Tarjeta"},
++    {"Type", "Tipo"},
++    {"NETPLAY", "NETPLAY"},
++    {"CONTROLLER", "MANDO"},
++    {"CONTROLLER - PLAYER", "MANDO - JUGADOR"},
++    {"Input source", "Fuente de entrada"},
++    {"Rename Gamepad", "Renombrar mando"},
++    {"Delete Gamepad", "Borrar mando"},
++    {"Display name for this gamepad:", "Nombre visible de este mando:"},
++    {"Cancel", "Cancelar"},
++    {"Deadzone", "Zona muerta"},
++    {"DISPLAY", "PANTALLA"},
++    {"AUDIO", "AUDIO"},
++    {"HOTKEYS", "ATAJOS"},
++    {"SYSTEM", "SISTEMA"},
++    {"INPUT", "CONTROLES"},
++    {"ONLINE", "EN LÍNEA"},
++    {"CREDITS", "CRÉDITOS"},
++    {"ASSIST TOOLS / CHEATS", "HERRAMIENTAS / TRUCOS"},
++    {"MOUSE", "RATÓN"},
++    {"SAVES", "PARTIDAS"},
++    {"LOCALIZATION", "IDIOMA"},
++    {"SOLAR SENSOR", "SENSOR SOLAR"},
++    {"ROM PATCH", "PARCHE DE ROM"},
++    {"Window size", "Tamaño de ventana"},
++    {"Window scale applies to windowed mode only.", "La escala de ventana solo vale en modo ventana."},
++    {"Screen layout", "Disposición de pantallas"},
++    {"Scaling filter", "Filtro de escala"},
++    {"Linear filtering", "Filtrado lineal"},
++    {"Affine background smoothing", "Suavizado de fondos afines"},
++    {"Shader", "Shader"},
++    {"Custom", "Personalizado"},
++    {"Folder", "Carpeta"},
++    {"Supersampling", "Supersampling"},
++    {"Match display", "Igual a la pantalla"},
++    {"Perspective textures", "Texturas con perspectiva"},
++    {"Screen model", "Modelo de pantalla"},
++    {"Frame interpolation", "Interpolación de fotogramas"},
++    {"Presentation target", "Frecuencia de presentación"},
++    {"Skip FMVs", "Saltar vídeos (FMV)"},
++    {"Rewind", "Rebobinar"},
++    {"Rewind buffer", "Memoria de rebobinado"},
++    {"Rewind interval", "Intervalo de rebobinado"},
++    {"HD texture pack", "Paquete de texturas HD"},
++    {"HD textures", "Texturas HD"},
++    {"Sample rate", "Frecuencia de muestreo"},
++    {"Output device", "Dispositivo de salida"},
++    {"Language", "Idioma"},
++    {"(system default)", "(predeterminado del sistema)"},
++    {"High-quality SPU", "SPU de alta calidad"},
++    {"Enable MSU-1 music", "Activar música MSU-1"},
++    {"BIOS", "BIOS"},
++    {"Retail GBA BIOS required", "Requiere la BIOS original de GBA"},
++    {"Use OpenBIOS", "Usar OpenBIOS"},
++    {"Clear", "Limpiar"},
++    {"Edit", "Editar"},
++    {"Edit##cc", "Editar##cc"},
++    {"Save", "Guardar"},
++    {"Save##cc", "Guardar##cc"},
++    {"Browse...", "Buscar..."},
++    {"Cancel##cc", "Cancelar##cc"},
++    {"Optimize FMV Playback", "Optimizar vídeos (FMV)"},
++    {"Features", "Funciones"},
++    {"Installed packages", "Paquetes instalados"},
++    {"Player name", "Nombre del jugador"},
++    {"console default", "predeterminado de la consola"},
++    {"Default", "Predeterminado"},
++    {"Display refresh", "Frecuencia de pantalla"},
++    {"Software", "Software"},
++    {"OpenGL", "OpenGL"},
++    {"Reset", "Reiniciar"},
++    {"Pause", "Pausa"},
++    {"Pause (dimmed)", "Pausa (oscurecida)"},
++    {"Fast-forward", "Avance rápido"},
++    {"Window bigger", "Ventana más grande"},
++    {"Window smaller", "Ventana más pequeña"},
++    {"Volume up", "Subir volumen"},
++    {"Volume down", "Bajar volumen"},
++    {"FPS readout", "Mostrar FPS"},
++    {"Toggle renderer", "Cambiar renderizador"},
++    {"Save states menu", "Menú de estados guardados"},
++    {"Open launcher", "Abrir launcher"},
++    {"RESUME", "CONTINUAR"},
++    {"Launching...", "Iniciando..."},
++    {"QUIT GAME", "SALIR DEL JUEGO"},
++    {"(unbound)", "(sin asignar)"},
++    {"[ press... ]", "[ pulsa... ]"},
++    {"Enable Assist Tools / Cheats", "Activar herramientas / trucos"},
++    {"FAST-FORWARD SPEED", "VELOCIDAD DE AVANCE RÁPIDO"},
++    {"Enable ROM patch", "Activar parche de ROM"},
++    {"No patch selected", "Ningún parche elegido"},
++    {"Disc to boot", "Disco de inicio"},
++    {"Disc image", "Imagen del disco"},
++    {"Not the image this build was made from", "No es la imagen con la que se generó esta versión"},
++    {"Click to enlarge", "Haz clic para ampliar"},
++    {"Close", "Cerrar"},
++    {"No readable cover images in this folder.", "No hay portadas legibles en esta carpeta."},
++    {"The game folder is not known, so a cover cannot be saved.", "No se conoce la carpeta del juego, así que no se puede guardar la portada."},
++    {"Change Game...", "Cambiar juego..."},
++    {"This disc was chosen before the game started. To change it, quit and start again.", "Este disco se eligió antes de iniciar el juego. Para cambiarlo, sal y vuelve a abrir."},
++    {"Choose extracted folder...", "Elegir carpeta extraída..."},
++    {"required", "obligatorio"},
++    {"Select it in Settings > System.", "Elígelo en Configuración > Sistema."},
++    {"No card", "Sin tarjeta"},
++    {"Eject", "Expulsar"},
++    {"Close the game before changing memory cards.", "Cierra el juego antes de cambiar de memory card."},
++    {"No cartridge", "Sin cartucho"},
++    {"Cartridge file unavailable", "Archivo del cartucho no disponible"},
++    {"Battery save", "Guardado de batería"},
++    {"No save selected", "Ninguna partida elegida"},
++    {"Battery save file unavailable", "Archivo de guardado de batería no disponible"},
++    {"Mouse", "Ratón"},
++    {"Microphone boost", "Ganancia del micrófono"},
++    {"Off while this mod is on:", "Desactivado mientras este mod esté activo:"},
++    {"Soundtrack", "Banda sonora"},
++    {"Installed pack music", "Música del paquete instalado"},
++    {"Found automatically", "Encontrado automáticamente"},
++    {"Select BIOS...", "Elegir BIOS..."},
++    {"System file information is unavailable.", "La información del archivo de sistema no está disponible."},
++    {"Select...", "Elegir..."},
++    {"PGXP", "PGXP"},
++    {"Hotkeys", "Atajos"},
++    {"Save Profile", "Guardar perfil"},
++    {"Send", "Enviar"},
++    {"Cartridges", "Cartuchos"},
++    {"Chat", "Chat"},
++    {"Leave Lobby", "Salir de la sala"},
++    {"Room Info", "Info de la sala"},
++    {"View Mods", "Ver mods"},
++    {"EXP", "EXP"},
++    {"DEV", "DEV"},
++    {"EXPERIMENTAL", "EXPERIMENTAL"},
++    {"DEVELOPER", "DESARROLLADOR"},
++    {"%d mod package could not be loaded", "No se pudo cargar %d paquete de mod"},
++    {"%d mod packages could not be loaded", "No se pudieron cargar %d paquetes de mod"},
++    {"Show in Quick Mods", "Mostrar en mods rápidos"},
++    {"Clear selection", "Limpiar selección"},
++    {"Open folder", "Abrir carpeta"},
++    {"Content name", "Nombre del contenido"},
++    {"This content will be checked before anything is installed.", "Este contenido se revisará antes de instalar nada."},
++    {"Import", "Importar"},
++    {"Review your content", "Revisa tu contenido"},
++    {"Check the details below, then choose Import.", "Revisa los detalles abajo y elige Importar."},
++    {"Custom Content", "Contenido personalizado"},
++    {"Import...", "Importar..."},
++    {"Import folder...", "Importar carpeta..."},
++    {"A few details need your review.", "Algunos detalles necesitan tu revisión."},
++    {"Importing custom content...", "Importando contenido personalizado..."},
++    {"Import complete.", "Importación completa."},
++    {"Import failed.", "La importación falló."},
++    {"Working...", "Trabajando..."},
++    {"Installed content", "Contenido instalado"},
++    {"No custom content installed yet.", "Aún no hay contenido personalizado instalado."},
++    {"Remove...", "Quitar..."},
++    {"Complete or cancel the content review first.", "Termina o cancela primero la revisión del contenido."},
++    {"Wait for the current import to finish.", "Espera a que termine la importación actual."},
++    {"This memory card cannot be used.", "No se puede usar esta memory card."},
++    {"Preparing your original game image.", "Preparando la imagen original del juego."},
++    {"Canceling preparation...", "Cancelando la preparación..."},
++    {"LOBBY", "SALA"},
++    {"Gamepad disconnected", "Mando desconectado"},
++    {"Tela larga: mostra mais do mapa nas laterais sem esticar personagens nem HUD.", "Pantalla panorámica: muestra más del mapa a los lados sin estirar personajes ni el HUD."},
++    {"Quadro intermediário real a cada quadro do jogo (de 30 para 60 fps) quando a câmera se move. A lógica do jogo continua igual.", "Un fotograma intermedio real por cada fotograma del juego (de 30 a 60 fps) cuando la cámara se mueve. La lógica del juego no cambia."},
++    {"HUD nas bordas", "HUD en los bordes"},
++    {"Em tela larga, o painel de status e os menus de batalha vão para os cantos da tela e liberam o centro do mapa.", "En pantalla panorámica, el panel de estado y los menús de batalla van a las esquinas y liberan el centro del mapa."},
++    {"HUD suave", "HUD suave"},
++    {"Suaviza as letras, números, ícones e molduras do HUD, dos menus e dos diálogos (filtro xBR), sem mexer no mapa nem nos personagens.", "Suaviza las letras, números, iconos y marcos del HUD, los menús y los diálogos (filtro xBR), sin tocar el mapa ni los personajes."},
++    {"Iluminação", "Iluminación"},
++    {"Luz de remaster no cenário: relevo nas texturas, sombras de contato nos cantos, sol quente e sombras frias, cores mais vivas, brilho suave e vinheta.", "Luz de remaster en el escenario: relieve en las texturas, sombras de contacto en las esquinas, sol cálido y sombras frías, colores más vivos, brillo suave y viñeta."},
++    {"Texto em HD", "Texto en HD"},
++    {"Redesenha em alta resolução as letras dos diálogos, menus, nomes e descrições. Funciona junto com \"Texturas em HD\", no renderizador OpenGL.", "Redibuja en alta resolución las letras de diálogos, menús, nombres y descripciones. Funciona junto con \"Texturas en HD\" en el renderizador OpenGL."},
++    {"Texturas em HD", "Texturas en HD"},
++    {"Cenário (chão, pedras, madeira, árvores) ampliado 4x com IA. HUD redesenhado em alta resolução. Precisa do renderizador OpenGL.", "Escenario (suelo, rocas, madera, árboles) ampliado 4x con IA. HUD redibujado en alta resolución. Necesita el renderizador OpenGL."},
++};
++
++static const LauncherI18nEntry kSpanishSuffixes[] = {
++    {" Applies with a quick restart when the menu closes; unsaved progress is lost.",
++     " Se aplica con un reinicio rápido al cerrar el menú; se pierde el progreso no guardado."},
++};
+diff --git a/src/common/launcher_i18n_ptbr.inc b/src/common/launcher_i18n_ptbr.inc
+new file mode 100644
+index 0000000..7ca92d9
+--- /dev/null
++++ b/src/common/launcher_i18n_ptbr.inc
+@@ -0,0 +1,457 @@
++/* Brazilian Portuguese (pt-BR): the in-game menu (runtime settings, the PSX
++ * menu provider, the bundled mods' names and their menu-cut descriptions). */
++static const LauncherI18nEntry kPortugueseBR[] = {
++    /* frame */
++    {"Game menu", "Menu do jogo"},
++    {"Settings", "Configurações"},
++    {"Resume", "Voltar ao jogo"},
++    {"< Back", "< Voltar"},
++    {"OPEN", "ABRIR"},
++    {"On", "Ligado"},
++    {"Off", "Desligado"},
++    {"Unavailable", "Indisponível"},
++    {"(not set)", "(não definido)"},
++    {"Tap a section or setting", "Toque numa seção ou opção"},
++    {"%s  Select    %s  Back    D-pad / Arrows  Navigate",
++     "%s  Selecionar    %s  Voltar    D-pad / Setas  Navegar"},
++    {"Enter / Cross", "Enter / X"},
++    {"Esc / Circle", "Esc / Bola"},
++    {"Select", "Selecionar"},
++    {"Back", "Voltar"},
++    /* sections */
++    {"Display", "Tela"},
++    {"Audio", "Áudio"},
++    {"System", "Sistema"},
++    {"Graphics", "Gráficos"},
++    {"Input", "Controles"},
++    {"Mods", "Mods"},
++    {"Disc", "Disco"},
++    /* status */
++    {"Applied", "Aplicado"},
++    {"Done", "Pronto"},
++    {"Saved", "Salvo"},
++    {"Press again to confirm", "Pressione de novo para confirmar"},
++    {"Applies after the match", "Aplica depois da partida"},
++    {"Applies with a quick restart when you close the menu",
++     "Aplica com reinício rápido ao fechar o menu"},
++    {"Unavailable online", "Indisponível online"},
++    {"Restart is unavailable online.", "Reiniciar não está disponível online."},
++    {"Press again to restart the game. Unsaved progress is lost.",
++     "Pressione de novo para reiniciar o jogo. O progresso não salvo é perdido."},
++    {"Restart is unavailable in this game mode.",
++     "Reiniciar não está disponível neste modo de jogo."},
++    {"Disc changes are unavailable in this game mode.",
++     "Troca de disco não está disponível neste modo de jogo."},
++    {"That disc could not be inserted.", "Não foi possível inserir esse disco."},
++    {"Online: the game keeps running", "Online: o jogo continua rodando"},
++    /* common runtime settings */
++    {"Fullscreen", "Tela cheia"},
++    {"Choose windowed or fullscreen output.", "Escolhe entre janela e tela cheia."},
++    {"Windowed", "Janela"},
++    {"Borderless", "Sem borda"},
++    {"Exclusive", "Exclusiva"},
++    {"Window scale", "Escala da janela"},
++    {"Resize the window in native-size steps.",
++     "Redimensiona a janela em múltiplos do tamanho original."},
++    {"View mode", "Modo de exibição"},
++    {"Native, fixed widescreen, or live window aspect.",
++     "Original, tela larga fixa ou proporção da janela."},
++    {"Native", "Original"},
++    {"Adaptive", "Adaptativo"},
++    {"Edge HUD", "HUD nas bordas"},
++    {"Anchor status groups to widescreen edges.",
++     "Prende os painéis de status às bordas da tela larga."},
++    {"Game dimming", "Escurecer o jogo"},
++    {"How dark the game gets behind a menu.", "Quanto o jogo escurece atrás de um menu."},
++    {"Menu opacity", "Opacidade do menu"},
++    {"How solid the menus' backgrounds are.", "Quão sólido é o fundo dos menus."},
++    {"Integer scaling", "Escala inteira"},
++    {"Snap output to whole native-pixel multiples.",
++     "Ajusta a imagem a múltiplos inteiros dos pixels originais."},
++    {"Linear filter", "Filtro linear"},
++    {"Smooth the final game image.", "Suaviza a imagem final do jogo."},
++    {"Texture filtering", "Filtragem de texturas"},
++    {"Choose nearest or linear sampling.", "Escolhe amostragem pixelada ou linear."},
++    {"Nearest", "Pixelado"},
++    {"Linear", "Linear"},
++    {"Bilinear", "Bilinear"},
++    {"Sharp", "Nítido"},
++    {"Bicubic", "Bicúbico"},
++    {"FMV filtering", "Filtragem dos vídeos"},
++    {"Choose how full-motion video is scaled up.", "Escolhe como os vídeos (FMV) são ampliados."},
++    {"Resolution scale", "Escala de resolução"},
++    {"Set the internal rendering resolution.", "Define a resolução interna de renderização."},
++    {"Color correction", "Correção de cor"},
++    {"LCD ghosting", "Rastro de LCD"},
++    {"Volume", "Volume"},
++    {"Enable or mute game audio output.", "Liga ou silencia o áudio do jogo."},
++    {"Set the in-game mixer volume.", "Define o volume do mixer do jogo."},
++    {"Resume game", "Voltar ao jogo"},
++    {"Close settings and return to the game.", "Fecha o menu e volta ao jogo."},
++    {"State slot", "Slot de estado"},
++    {"The slot Save state and Load state use.",
++     "O slot usado por Salvar estado e Carregar estado."},
++    {"Save state", "Salvar estado"},
++    {"Save the current state.", "Salva o estado atual."},
++    {"Load state", "Carregar estado"},
++    {"Load the current state slot.", "Carrega o estado do slot atual."},
++    {"Pause in menu", "Pausar no menu"},
++    {"Hold the game while a menu is open.", "Pausa o jogo enquanto um menu está aberto."},
++    {"Reset game", "Reiniciar o console"},
++    {"Reset the emulated machine.", "Reinicia a máquina emulada."},
++    {"Return to launcher", "Voltar ao launcher"},
++    {"Close the game, open the launcher. Press twice.",
++     "Fecha o jogo e abre o launcher. Pressione duas vezes."},
++    {"Press again for the launcher", "Pressione de novo para ir ao launcher"},
++    {"Quit game", "Sair do jogo"},
++    {"Close the game. Press twice.", "Fecha o jogo. Pressione duas vezes."},
++    {"Press again to quit", "Pressione de novo para sair"},
++    /* PSX menu provider */
++    {"Renderer", "Renderizador"},
++    {"Applies with a restart when the menu closes.", "Aplica com reinício ao fechar o menu."},
++    {"Render thread", "Thread de renderização"},
++    {"Use a second CPU thread for OpenGL; restarts when this menu closes.",
++     "Usa uma segunda thread da CPU para o OpenGL; reinicia ao fechar o menu."},
++    {"Present thread", "Thread de apresentação"},
++    {"Present OpenGL frames on another thread. Requires Render thread; restarts when this menu closes.",
++     "Apresenta os quadros OpenGL em outra thread. Requer Thread de renderização; reinicia ao fechar o menu."},
++    {"VSync", "VSync"},
++    {"Driver synchronization and variable-refresh presentation.",
++     "Sincronização do driver e taxa de atualização variável."},
++    {"Selected disc", "Disco selecionado"},
++    {"Choose a disc, then Insert disc and resume.",
++     "Escolha um disco e depois Inserir disco e continuar."},
++    {"Insert disc and resume", "Inserir disco e continuar"},
++    {"Change the disc while the game keeps running.", "Troca o disco com o jogo rodando."},
++    {"Port 1", "Porta 1"},
++    {"Port 2", "Porta 2"},
++    {"1x (Native)", "1x (Original)"},
++    {"FXAA (high quality)", "FXAA (alta qualidade)"},
++    {"Game default", "Padrão do jogo"},
++    {"Smooth", "Suave"},
++    {"Off (true colour)", "Desligado (cor real)"},
++    {"Console", "Console"},
++    {"Fine", "Fino"},
++    {"Reinsert current disc", "Reinserir o disco atual"},
++    {"Open and close the lid with the same disc.", "Abre e fecha a tampa com o mesmo disco."},
++    {"Controller 1 port", "Porta do controle 1"},
++    {"Move controller 1 to console port 2 or back, as if the plug were moved. Some games ask for it.",
++     "Move o controle 1 para a porta 2 do console e de volta, como se trocasse o plugue. Alguns jogos pedem isso."},
++    {"Restart game", "Reiniciar o jogo"},
++    {"Reset the console: the game starts again from its boot screen. Unsaved progress is lost.",
++     "Reinicia o console: o jogo volta à tela inicial. O progresso não salvo é perdido."},
++    {"Internal resolution", "Resolução interna"},
++    {"Render the 3D picture at a higher scale. Higher is sharper and uses more GPU.",
++     "Renderiza o 3D numa escala maior. Quanto maior, mais nítido e mais pesado para a GPU."},
++    {"PGXP precision", "Precisão PGXP"},
++    {"Steadier 3D: polygons stop wobbling and textures stop warping. Applies with a quick restart.",
++     "3D mais estável: os polígonos param de tremer e as texturas de distorcer. Aplica com reinício rápido."},
++    {"Antialiasing", "Antisserrilhado"},
++    {"Smooth jagged edges of the finished picture.", "Suaviza as bordas serrilhadas da imagem final."},
++    {"CRT filter", "Filtro CRT"},
++    {"A period TV look (colour and scanlines). Applies with a quick restart.",
++     "Visual de TV antiga (cores e linhas). Aplica com reinício rápido."},
++    {"Scanlines", "Linhas de varredura"},
++    {"Dark gaps between display lines, like a CRT. Uses the CRT filter.",
++     "Faixas escuras entre as linhas da tela, como num CRT. Usa o filtro CRT."},
++    {"Smoothing", "Suavização"},
++    {"How the picture is scaled to the window: Smooth blends pixels, Sharp keeps hard edges.",
++     "Como a imagem é ampliada para a janela: Suave mistura os pixels, Nítido mantém as bordas."},
++    {"Nearest is the console's look; Bilinear softens; xBR rounds pixel-art edges.",
++     "Pixelado é o visual do console; Bilinear suaviza; xBR arredonda as bordas da pixel art."},
++    {"Dithering", "Pontilhado"},
++    {"The console's dither pattern. Off shows true colour; Fine dithers at the internal resolution.",
++     "O pontilhado do console. Desligado mostra a cor real; Fino pontilha na resolução interna."},
++    /* bundled mods (names and the menu's cut of their descriptions) */
++    {"HD Texture Packs", "Pacotes de texturas HD"},
++    {"Disabled by default. Install PNG/JPEG/WebP artwork in replacements, or enable Dump textures to collect originals.",
++     "Desligado por padrão. Instale artes PNG/JPEG/WebP em replacements ou ligue Dump textures para coletar as originais."},
++    {"TCP Debug Server", "Servidor de depuração TCP"},
++    {"Allow local tools such as Archipelago to read and write game memory. Listens on localhost (127.0.0.1), port 4370 by default.",
++     "Permite que ferramentas locais, como o Archipelago, leiam e escrevam a memória do jogo. Escuta em localhost (127.0.0.1), porta 4370 por padrão."},
++    {"Playable Replays (Single Player)", "Replays jogáveis (um jogador)"},
++    {"Enabled by default. Saves a playable .psxrpl file in saves/replays when you quit normally. Applies on the next launch.",
++     "Ligado por padrão. Salva um arquivo .psxrpl jogável em saves/replays ao sair normalmente. Vale a partir da próxima abertura."},
++    {"Bezel Artwork", "Moldura"},
++    {"Disabled by default. Select an image file to draw behind the game image whenever the selected aspect ratio leaves side or top/bottom margins.",
++     "Desligado por padrão. Escolha uma imagem para desenhar atrás do jogo quando a proporção deixar margens laterais ou em cima e embaixo."},
++    {"Input Recording", "Gravação de entradas"},
++    {"Records inputs and diagnostic information. Your saved choice is remembered.",
++     "Grava as entradas e informações de diagnóstico. Sua escolha fica salva."},
++    {"Input Display", "Mostrar entradas"},
++    {"Shows accepted controller input and the frame counter.",
++     "Mostra os botões aceitos do controle e o contador de quadros."},
++    {"CD Speed", "Velocidade do CD"},
++    {"8 MB Main RAM", "RAM principal de 8 MB"},
++    {"Interface language of these menus. The game's own text does not change.",
++     "Idioma destes menus. O texto do jogo não muda."},
++    /* PC launcher */
++    {"Assist Tools", "Ferramentas de ajuda"},
++    {"Credits", "Créditos"},
++    {"Set player name", "Definir nome do jogador"},
++    {"Install", "Instalar"},
++    {"Install Mod Package", "Instalar pacote de mod"},
++    {"Package installed. Changes apply when you press PLAY.", "Pacote instalado. As mudanças valem ao apertar JOGAR."},
++    {"Disable all", "Desligar tudo"},
++    {"Disable every installed mod feature", "Desliga todas as funções de mod instaladas"},
++    {"Search features, groups, packages...", "Buscar funções, grupos, pacotes..."},
++    {"General", "Geral"},
++    {"No matching features.", "Nenhuma função encontrada."},
++    {"No mod features installed.", "Nenhuma função de mod instalada."},
++    {"Disable", "Desligar"},
++    {"Enable", "Ligar"},
++    {"From", "De"},
++    {"Source: ", "Origem: "},
++    {"Project page", "Página do projeto"},
++    {"3D camera controls", "Controles de câmera 3D"},
++    {"This mod adds live camera input. Review the current right-stick and keyboard bindings before playing.", "Este mod adiciona controle de câmera em tempo real. Confira os comandos do analógico direito e do teclado antes de jogar."},
++    {"Enable this feature to expose its camera bindings on the Controller page.", "Ligue esta função para mostrar os comandos de câmera na página Controle."},
++    {"Review Camera Bindings", "Conferir comandos de câmera"},
++    {"Files", "Arquivos"},
++    {"(optional)", "(opcional)"},
++    {"Not selected", "Não selecionado"},
++    {"Change folder", "Trocar pasta"},
++    {"Change file", "Trocar arquivo"},
++    {"Select folder", "Escolher pasta"},
++    {"Select file", "Escolher arquivo"},
++    {"Configuration", "Configuração"},
++    {"Install or select a feature to configure it.", "Instale ou escolha uma função para configurá-la."},
++    {"Skip launcher on boot", "Pular o launcher ao abrir"},
++    {"Record replay", "Gravar replay"},
++    {"Record this session's inputs to a replay file.", "Grava os comandos desta sessão num arquivo de replay."},
++    {"Restore Defaults", "Restaurar padrões"},
++    {"Host Lobby", "Criar sala"},
++    {"Network Settings", "Configurações de rede"},
++    {"Refresh", "Atualizar"},
++    {"Join Direct", "Entrar direto"},
++    {"Automatch", "Partida rápida"},
++    {"Queued", "Na fila"},
++    {"Actions##np_footer", "Ações##np_footer"},
++    {"Browse For", "Procurar"},
++    {"Browse", "Procurar"},
++    {"New", "Novo"},
++    {"Configure", "Configurar"},
++    {"Enabled", "Ligado"},
++    {"connected", "conectado"},
++    {"not assigned", "não atribuído"},
++    {"PLAY", "JOGAR"},
++    {"ROM", "ROM"},
++    {"Memory Card", "Memory card"},
++    {"Serial", "Serial"},
++    {"Region", "Região"},
++    {"ISO header", "Cabeçalho ISO"},
++    {"File", "Arquivo"},
++    {"Tracks", "Faixas"},
++    {"OK", "OK"},
++    {"Mismatch", "Não confere"},
++    {"Disc Selection", "Escolha do disco"},
++    {"No disc selected", "Nenhum disco escolhido"},
++    {"Disc verified", "Disco verificado"},
++    {"Disc verified (warnings)", "Disco verificado (avisos)"},
++    {"Disc verification failed", "Falha na verificação do disco"},
++    {"Disc not recognized", "Disco não reconhecido"},
++    {"Copy details", "Copiar detalhes"},
++    {"Copy this file's checksums and the required ROM", "Copia os checksums deste arquivo e a ROM exigida"},
++    {"Skip (Play Unpatched)", "Pular (jogar sem patch)"},
++    {"Patch ROM", "Aplicar patch na ROM"},
++    {"Insert...", "Inserir..."},
++    {"Browse save...", "Procurar save..."},
++    {"None", "Nenhum"},
++    {"Keyboard + Mouse", "Teclado + mouse"},
++    {"Keyboard", "Teclado"},
++    {"Controller", "Controle"},
++    {"(disconnected)", "(desconectado)"},
++    {"(no gamepad connected)", "(nenhum controle conectado)"},
++    {"PLAYER", "JOGADOR"},
++    {"Player", "Jogador"},
++    {"Card", "Cartão"},
++    {"Type", "Tipo"},
++    {"NETPLAY", "NETPLAY"},
++    {"CONTROLLER", "CONTROLE"},
++    {"CONTROLLER - PLAYER", "CONTROLE - JOGADOR"},
++    {"Input source", "Fonte de entrada"},
++    {"Rename Gamepad", "Renomear controle"},
++    {"Delete Gamepad", "Apagar controle"},
++    {"Display name for this gamepad:", "Nome exibido para este controle:"},
++    {"Cancel", "Cancelar"},
++    {"Deadzone", "Zona morta"},
++    {"DISPLAY", "TELA"},
++    {"AUDIO", "ÁUDIO"},
++    {"HOTKEYS", "ATALHOS"},
++    {"SYSTEM", "SISTEMA"},
++    {"INPUT", "CONTROLES"},
++    {"ONLINE", "ONLINE"},
++    {"CREDITS", "CRÉDITOS"},
++    {"ASSIST TOOLS / CHEATS", "FERRAMENTAS / TRAPAÇAS"},
++    {"MOUSE", "MOUSE"},
++    {"SAVES", "SAVES"},
++    {"LOCALIZATION", "IDIOMA"},
++    {"SOLAR SENSOR", "SENSOR SOLAR"},
++    {"ROM PATCH", "PATCH DA ROM"},
++    {"Window size", "Tamanho da janela"},
++    {"Window scale applies to windowed mode only.", "A escala da janela vale só no modo janela."},
++    {"Screen layout", "Disposição das telas"},
++    {"Scaling filter", "Filtro de escala"},
++    {"Linear filtering", "Filtragem linear"},
++    {"Affine background smoothing", "Suavização de fundos afins"},
++    {"Shader", "Shader"},
++    {"Custom", "Personalizado"},
++    {"Folder", "Pasta"},
++    {"Supersampling", "Supersampling"},
++    {"Match display", "Igual à tela"},
++    {"Perspective textures", "Texturas com perspectiva"},
++    {"Screen model", "Modelo de tela"},
++    {"Frame interpolation", "Interpolação de quadros"},
++    {"Presentation target", "Taxa de apresentação"},
++    {"Skip FMVs", "Pular vídeos (FMV)"},
++    {"Rewind", "Voltar no tempo"},
++    {"Rewind buffer", "Memória para voltar"},
++    {"Rewind interval", "Intervalo para voltar"},
++    {"HD texture pack", "Pacote de texturas HD"},
++    {"HD textures", "Texturas HD"},
++    {"Sample rate", "Taxa de amostragem"},
++    {"Output device", "Dispositivo de saída"},
++    {"Language", "Idioma"},
++    {"(system default)", "(padrão do sistema)"},
++    {"High-quality SPU", "SPU de alta qualidade"},
++    {"Enable MSU-1 music", "Ligar música MSU-1"},
++    {"BIOS", "BIOS"},
++    {"Retail GBA BIOS required", "Requer a BIOS original do GBA"},
++    {"Use OpenBIOS", "Usar OpenBIOS"},
++    {"Clear", "Limpar"},
++    {"Edit", "Editar"},
++    {"Edit##cc", "Editar##cc"},
++    {"Save", "Salvar"},
++    {"Save##cc", "Salvar##cc"},
++    {"Browse...", "Procurar..."},
++    {"Cancel##cc", "Cancelar##cc"},
++    {"Optimize FMV Playback", "Otimizar vídeos (FMV)"},
++    {"Features", "Funções"},
++    {"Installed packages", "Pacotes instalados"},
++    {"Player name", "Nome do jogador"},
++    {"console default", "padrão do console"},
++    {"Default", "Padrão"},
++    {"Display refresh", "Taxa da tela"},
++    {"Software", "Software"},
++    {"OpenGL", "OpenGL"},
++    {"Reset", "Reiniciar"},
++    {"Pause", "Pausar"},
++    {"Pause (dimmed)", "Pausar (escurecido)"},
++    {"Fast-forward", "Acelerar"},
++    {"Window bigger", "Janela maior"},
++    {"Window smaller", "Janela menor"},
++    {"Volume up", "Aumentar volume"},
++    {"Volume down", "Diminuir volume"},
++    {"FPS readout", "Mostrar FPS"},
++    {"Toggle renderer", "Trocar renderizador"},
++    {"Save states menu", "Menu de estados salvos"},
++    {"Open launcher", "Abrir launcher"},
++    {"RESUME", "CONTINUAR"},
++    {"Launching...", "Abrindo..."},
++    {"QUIT GAME", "SAIR DO JOGO"},
++    {"(unbound)", "(sem tecla)"},
++    {"[ press... ]", "[ aperte... ]"},
++    {"Enable Assist Tools / Cheats", "Ligar ferramentas / trapaças"},
++    {"FAST-FORWARD SPEED", "VELOCIDADE DE ACELERAÇÃO"},
++    {"Enable ROM patch", "Ligar patch da ROM"},
++    {"No patch selected", "Nenhum patch escolhido"},
++    {"Disc to boot", "Disco para iniciar"},
++    {"Disc image", "Imagem do disco"},
++    {"Not the image this build was made from", "Não é a imagem usada para gerar esta versão"},
++    {"Click to enlarge", "Clique para ampliar"},
++    {"Close", "Fechar"},
++    {"No readable cover images in this folder.", "Nenhuma capa legível nesta pasta."},
++    {"The game folder is not known, so a cover cannot be saved.", "A pasta do jogo é desconhecida, então a capa não pode ser salva."},
++    {"Change Game...", "Trocar jogo..."},
++    {"This disc was chosen before the game started. To change it, quit and start again.", "Este disco foi escolhido antes de o jogo começar. Para trocar, saia e abra de novo."},
++    {"Choose extracted folder...", "Escolher pasta extraída..."},
++    {"required", "obrigatório"},
++    {"Select it in Settings > System.", "Escolha em Configurações > Sistema."},
++    {"No card", "Sem cartão"},
++    {"Eject", "Ejetar"},
++    {"Close the game before changing memory cards.", "Feche o jogo antes de trocar de memory card."},
++    {"No cartridge", "Sem cartucho"},
++    {"Cartridge file unavailable", "Arquivo do cartucho indisponível"},
++    {"Battery save", "Save da bateria"},
++    {"No save selected", "Nenhum save escolhido"},
++    {"Battery save file unavailable", "Arquivo de save da bateria indisponível"},
++    {"Mouse", "Mouse"},
++    {"Microphone boost", "Ganho do microfone"},
++    {"Off while this mod is on:", "Desligado enquanto este mod estiver ligado:"},
++    {"Soundtrack", "Trilha sonora"},
++    {"Installed pack music", "Música do pacote instalado"},
++    {"Found automatically", "Encontrado automaticamente"},
++    {"Select BIOS...", "Escolher BIOS..."},
++    {"System file information is unavailable.", "Informações do arquivo de sistema indisponíveis."},
++    {"Select...", "Escolher..."},
++    {"PGXP", "PGXP"},
++    {"Hotkeys", "Atalhos"},
++    {"Save Profile", "Salvar perfil"},
++    {"Send", "Enviar"},
++    {"Cartridges", "Cartuchos"},
++    {"Chat", "Chat"},
++    {"Leave Lobby", "Sair da sala"},
++    {"Room Info", "Info da sala"},
++    {"View Mods", "Ver mods"},
++    {"EXP", "EXP"},
++    {"DEV", "DEV"},
++    {"EXPERIMENTAL", "EXPERIMENTAL"},
++    {"DEVELOPER", "DESENVOLVEDOR"},
++    {"%d mod package could not be loaded", "%d pacote de mod não pôde ser carregado"},
++    {"%d mod packages could not be loaded", "%d pacotes de mod não puderam ser carregados"},
++    {"Show in Quick Mods", "Mostrar nos mods rápidos"},
++    {"Clear selection", "Limpar seleção"},
++    {"Open folder", "Abrir pasta"},
++    {"Content name", "Nome do conteúdo"},
++    {"This content will be checked before anything is installed.", "Este conteúdo será verificado antes de qualquer instalação."},
++    {"Import", "Importar"},
++    {"Review your content", "Confira seu conteúdo"},
++    {"Check the details below, then choose Import.", "Confira os detalhes abaixo e escolha Importar."},
++    {"Custom Content", "Conteúdo personalizado"},
++    {"Import...", "Importar..."},
++    {"Import folder...", "Importar pasta..."},
++    {"A few details need your review.", "Alguns detalhes precisam da sua revisão."},
++    {"Importing custom content...", "Importando conteúdo personalizado..."},
++    {"Import complete.", "Importação concluída."},
++    {"Import failed.", "A importação falhou."},
++    {"Working...", "Trabalhando..."},
++    {"Installed content", "Conteúdo instalado"},
++    {"No custom content installed yet.", "Nenhum conteúdo personalizado instalado ainda."},
++    {"Remove...", "Remover..."},
++    {"Complete or cancel the content review first.", "Conclua ou cancele a revisão do conteúdo primeiro."},
++    {"Wait for the current import to finish.", "Espere a importação atual terminar."},
++    {"This memory card cannot be used.", "Este memory card não pode ser usado."},
++    {"Preparing your original game image.", "Preparando a imagem original do jogo."},
++    {"Canceling preparation...", "Cancelando a preparação..."},
++    {"LOBBY", "SALA"},
++    {"Gamepad disconnected", "Controle desconectado"},
++    /* Alundra's own mods (mods/preloaded). */
++    {"Widescreen 16:9", "Tela larga 16:9"},
++    {"Renders the game in 16:9 (instead of 4:3). Experimental.",
++     "Mostra o jogo em 16:9 (em vez de 4:3). Experimental."},
++    {"HUD in screen corners", "Marcadores nos cantos"},
++    {"Moves the HUD to the screen corners in 16:9 (hearts top left, items bottom left, gilder bottom right). Needs Widescreen.",
++     "Leva vida, itens e dinheiro para os cantos da tela em 16:9. Precisa da tela larga."},
++    {"Background colour", "Cor de fundo"},
++    {"Fills the area outside the map/overlay with the room's background colour in 16:9.",
++     "Em 16:9, preenche a área fora do mapa com a cor de fundo do local."},
++    {"Soft map edge", "Borda suave do mapa"},
++    {"Soft fade at the left and right map edge in 16:9.",
++     "Em 16:9, escurece aos poucos as bordas esquerda e direita do mapa."},
++    {"Limit camera at map edge", "Câmera dentro do mapa"},
++    {"Keeps the camera inside the map in 16:9 (no view past the map edge) in rooms with a known edge. Replaces the soft edge fade there.",
++     "Em 16:9, a câmera não passa da borda do mapa nos locais com borda conhecida, no lugar da borda suave."},
++    {"Black side bars (4:3 scenes)", "Barras pretas em cenas 4:3"},
++    {"Black bars left and right in selected scenes that should only show 4:3.",
++     "Barras pretas nas laterais das cenas feitas só para 4:3."},
++    {"Cheat: Infinite HP", "Trapaça: vida infinita"},
++    {"Test aid: keeps HP at the maximum at all times.", "Mantém a vida sempre no máximo."},
++    {"Cheat: Infinite gilder", "Trapaça: dinheiro infinito"},
++    {"Test aid: keeps gilder at 9999.", "Mantém o dinheiro em 9999."},
++};
++
++/* Sentences appended to a translated description (mod rows). */
++static const LauncherI18nEntry kPortugueseBRSuffixes[] = {
++    {" Applies with a quick restart when the menu closes; unsaved progress is lost.",
++     " Aplica com reinício rápido ao fechar o menu; o progresso não salvo é perdido."},
++};
+diff --git a/src/common/recomp_runtime_ui_internal.h b/src/common/recomp_runtime_ui_internal.h
+index a5279e0..ae51825 100644
+--- a/src/common/recomp_runtime_ui_internal.h
++++ b/src/common/recomp_runtime_ui_internal.h
+@@ -31,7 +31,7 @@ struct RecompRuntimeUi {
+     size_t row_stack[RECOMP_RUNTIME_UI_MAX_DEPTH]; /* row to restore on Back */
+     unsigned status_frames;
+     float status_frame_fraction;
+-    char status[48];
++    char status[160]; /* translated sentences are longer than the English ones */
+     RecompRuntimeUiItem *owned_items;
+     const char **owned_view_choices;
+     int *owned_view_values;
+diff --git a/src/consoles/psx/psx_menu_provider.cpp b/src/consoles/psx/psx_menu_provider.cpp
+index a8f9032..6d5de96 100644
+--- a/src/consoles/psx/psx_menu_provider.cpp
++++ b/src/consoles/psx/psx_menu_provider.cpp
+@@ -10,6 +10,7 @@
+ #endif
+ 
+ #if defined(RUI_PSX_HAS_MENU_HOST)
++#include "launcher_i18n.h"
+ #include "psx_menu_host.h"
+ #include "recomp_launcher.h"
+ #include "recomp_ui_psx_menu.h"
+@@ -17,6 +18,7 @@
+ #include "common/recomp_runtime_ui_internal.h"
+ 
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace rui_psx {
+@@ -67,6 +69,14 @@ RecompRuntimeUiItem g_extra[] = {
+      RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, nullptr, 0, nullptr},
+ };
+ 
++// Menu language (launcher_i18n): the names stay in their own language.
++const char *const kLangChoices[] = {"Português (BR)", "English", "Español"};
++const char *const kLangCodes[] = {"pt-BR", "en", "es"};
++const RecompRuntimeUiItem g_lang_row = {
++    "system.language", "System", "Language",
++    "Interface language of these menus. The game's own text does not change.",
++    RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, kLangChoices, 3, nullptr};
++
+ // Session rows: only when the runtime offers them (PsxMenuHost session_*).
+ const char *const kPortChoices[] = {"Port 1", "Port 2"};
+ const char *const kIresChoices[] = {"1x (Native)", "2x", "3x", "4x", "5x", "6x", "8x"};
+@@ -111,7 +121,66 @@ const RecompRuntimeUiItem g_session_rows[] = {
+      RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, kDitherChoices, 3, nullptr},
+ };
+ constexpr size_t kSessionRowCount = sizeof g_session_rows / sizeof g_session_rows[0];
+-RecompRuntimeUiItem g_items[sizeof g_extra / sizeof g_extra[0] + kSessionRowCount];
++
++// Mods: one switch per installed feature, through the host's mod_set (saved
++// to mods/state.toml). A feature switch runs from the next session, so a
++// changed row restarts the game when the menu closes, like Render thread.
++constexpr int kModRows = 32;
++constexpr unsigned kModRestart = 1u << 17;
++RecompRuntimeUiItem g_mod_items[kModRows];
++struct ModRow {
++    char key[16], pkg[RECOMP_LAUNCHER_MOD_ID_MAX], feat[RECOMP_LAUNCHER_MOD_ID_MAX];
++    char label[128], desc[512];
++    int boot, value;
++};
++ModRow g_mods[kModRows];
++int g_mod_count = 0;
++
++RecompRuntimeUiItem g_items[sizeof g_extra / sizeof g_extra[0] + kSessionRowCount + kModRows + 1];
++
++// Reads the catalogue; with refresh only the values of the listed rows.
++void load_mods(bool refresh) {
++    RecompLauncherCGameInfo gi{};
++    if (g_host && g_host->launcher_game_info) g_host->launcher_game_info(&gi);
++    if (!refresh) g_mod_count = 0;
++    if (!gi.mods || !gi.mods->feature_count || !gi.mods->feature_get) return;
++    const int count = gi.mods->feature_count(gi.mods->ctx);
++    for (int i = 0; i < count; ++i) {
++        RecompLauncherCModFeature f{};
++        if (!gi.mods->feature_get(gi.mods->ctx, i, &f)) continue;
++        if (refresh) {
++            for (int r = 0; r < g_mod_count; ++r)
++                if (!std::strcmp(g_mods[r].pkg, f.package_id) && !std::strcmp(g_mods[r].feat, f.id))
++                    g_mods[r].boot = g_mods[r].value = f.enabled ? 1 : 0;
++            continue;
++        }
++        if (g_mod_count >= kModRows || (f.hidden && !f.enabled) || !f.package_id[0]) continue;
++        ModRow &m = g_mods[g_mod_count];
++        std::snprintf(m.key, sizeof m.key, "mods.%d", g_mod_count);
++        std::snprintf(m.pkg, sizeof m.pkg, "%s", f.package_id);
++        std::snprintf(m.feat, sizeof m.feat, "%s", f.id);
++        std::snprintf(m.label, sizeof m.label, "%s", f.name[0] ? f.name : f.id);
++        // The first sentences of the description (the Mods page has it all).
++        size_t cut = std::strlen(f.description);
++        if (cut > 150) {
++            cut = 150;
++            for (size_t k = 150; k > 40; --k)
++                if (f.description[k - 1] == '.' && f.description[k] == ' ') { cut = k; break; }
++        }
++        std::snprintf(m.desc, sizeof m.desc, "%.*s%s", (int)cut, f.description,
++                      " Applies with a quick restart when the menu closes; unsaved progress is lost.");
++        m.boot = m.value = f.enabled ? 1 : 0;
++        g_mod_items[g_mod_count] = {m.key, "Mods", m.label, m.desc,
++                                    RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr};
++        ++g_mod_count;
++    }
++}
++
++ModRow *mod_of(const RecompRuntimeUiItem *item) {
++    if (!item || !item->key || std::strncmp(item->key, "mods.", 5)) return nullptr;
++    const int i = std::atoi(item->key + 5);
++    return i >= 0 && i < g_mod_count ? &g_mods[i] : nullptr;
++}
+ 
+ #if defined(PSX_MENU_HOST_HAS_SESSION)
+ bool has_session() { return g_host && g_host->session_get && g_host->session_set && g_host->session_enabled; }
+@@ -158,12 +227,13 @@ void apply_video() {
+         status("Applies after the match");
+         return;  // never relaunch during netplay
+     }
+-    g_restart = (g_restart & kSessionRestart) |
++    g_restart = (g_restart & (kSessionRestart | kModRestart)) |
+                 (bits & (PSX_VIDEO_RESTART_RENDERER | PSX_VIDEO_RESTART_RESOLUTION | PSX_VIDEO_RESTART_THREADS));
+     if (g_restart) status("Applies with a quick restart when you close the menu");
+ }
+ 
+ int cb_get(void *, const RecompRuntimeUiItem *item, int *out) {
++    if (ModRow *m = mod_of(item)) { *out = m->value; return 1; }
+ #if defined(PSX_MENU_HOST_HAS_SESSION)
+     if (const int s = session_of(item)) return has_session() ? g_host->session_get(s, out) : 0;
+ #endif
+@@ -176,11 +246,25 @@ int cb_get(void *, const RecompRuntimeUiItem *item, int *out) {
+ #endif
+     else if (is(item, RECOMP_RUNTIME_UI_KEY_PAUSE_IN_MENU)) *out = g_pause_in_menu ? 1 : 0;
+     else if (is(item, "media.disc")) *out = g_disc;
++    else if (is(item, "system.language")) {
++        const char *lang = launcher_i18n_normalize(launcher_i18n_language());
++        *out = 0;
++        for (int i = 0; i < 3; ++i) if (!std::strcmp(lang, kLangCodes[i])) *out = i;
++    }
+     else return 0;
+     return 1;
+ }
+ 
+ int cb_set(void *, const RecompRuntimeUiItem *item, int v) {
++    if (ModRow *m = mod_of(item)) {
++        if (!g_host || !g_host->mod_set || netplay()) { status("Unavailable online"); return 0; }
++        (void)g_host->mod_set(m->pkg, m->feat, nullptr, v ? "true" : "false");
++        m->value = v ? 1 : 0;
++        bool changed = false;
++        for (int i = 0; i < g_mod_count; ++i) changed = changed || g_mods[i].value != g_mods[i].boot;
++        g_restart = changed ? (g_restart | kModRestart) : (g_restart & ~kModRestart);
++        return 1;
++    }
+ #if defined(PSX_MENU_HOST_HAS_SESSION)
+     if (const int s = session_of(item)) {
+         const int rc = has_session() ? g_host->session_set(s, v) : 0;
+@@ -216,6 +300,10 @@ int cb_set(void *, const RecompRuntimeUiItem *item, int v) {
+         if (v < 1 || v > disc_count()) return 0;
+         g_disc = v;
+         return 1;
++    } else if (is(item, "system.language")) {
++        if (v < 0 || v > 2) return 0;
++        launcher_i18n_set_language(kLangCodes[v]);
++        return 1;
+     } else {
+         return 0;
+     }
+@@ -280,6 +368,7 @@ int cb_action(void *, const RecompRuntimeUiItem *item) {
+ }
+ 
+ int cb_enabled(void *, const RecompRuntimeUiItem *item) {
++    if (mod_of(item)) return !netplay();
+ #if defined(PSX_MENU_HOST_HAS_SESSION)
+     if (const int s = session_of(item)) return has_session() && g_host->session_enabled(s);
+ #endif
+@@ -298,6 +387,7 @@ void cb_visibility(void *, int open) {
+         recomp_runtime_ui_enter_section(g_ui, 0);
+         recomp_runtime_ui_leave_section(g_ui);
+         if (g_host->video_get) g_host->video_get(&g_video);
++        load_mods(true);
+         g_restart = 0;
+         g_restart_armed = false;
+         const int mounted = g_host->disc_mounted ? g_host->disc_mounted() : 0;
+@@ -369,6 +459,13 @@ int p_attach(void *, void *, void *, const PsxMenuHost *host) {
+     const bool session = has_session();
+     if (session)
+         cfg.features |= RECOMP_RUNTIME_UI_STANDARD_WINDOW_SCALE | RECOMP_RUNTIME_UI_STANDARD_VOLUME;
++#if defined(__ANDROID__)
++    // The app is always one full-screen surface, on a small touch screen, and
++    // quitting the game already goes back to the app's own launcher.
++    cfg.features &= ~(RECOMP_RUNTIME_UI_STANDARD_FULLSCREEN | RECOMP_RUNTIME_UI_STANDARD_WINDOW_SCALE |
++                      RECOMP_RUNTIME_UI_STANDARD_RETURN_TO_LAUNCHER);
++    cfg.menu.presentation_flags |= RECOMP_RUNTIME_UI_PRESENTATION_TOUCH_FRIENDLY;
++#endif
+     cfg.window_scale_max = 4;
+     size_t n = 0;
+     const size_t base = discs > 1 ? INSERT + 1 : DISC;
+@@ -380,6 +477,9 @@ int p_attach(void *, void *, void *, const PsxMenuHost *host) {
+         for (size_t i = LOOK_FIRST; i < kSessionRowCount; ++i) g_items[n++] = g_session_rows[i];
+ #endif
+     }
++    g_items[n++] = g_lang_row;
++    load_mods(false);
++    for (int i = 0; i < g_mod_count; ++i) g_items[n++] = g_mod_items[i];
+     cfg.extra_items = g_items;
+     cfg.extra_item_count = n;
+     g_ui = recomp_runtime_ui_create_standard(&cfg);
+diff --git a/src/consoles/psx/psx_menu_provider_imgui.cpp b/src/consoles/psx/psx_menu_provider_imgui.cpp
+index cbcf214..b3cd11d 100644
+--- a/src/consoles/psx/psx_menu_provider_imgui.cpp
++++ b/src/consoles/psx/psx_menu_provider_imgui.cpp
+@@ -19,8 +19,11 @@
+ #include <SDL.h>
+ #endif
+ 
++#include <algorithm>
+ #include <cfloat>
++#include <cmath>
+ #include <cstdint>
++#include <cstdio>
+ 
+ namespace rui_psx {
+ namespace {
+@@ -35,6 +38,48 @@ constexpr unsigned kBack = 1u << SDL_GAMEPAD_BUTTON_BACK;
+ constexpr unsigned kL3 = 1u << SDL_GAMEPAD_BUTTON_LEFT_STICK;
+ #endif
+ 
++#if defined(__ANDROID__)
++// One finger drives the menu: a tap clicks a row, a vertical drag scrolls.
++int g_w = 0, g_h = 0;            // last drawn size, under lock()
++bool g_finger = false, g_drag = false;
++SDL_FingerID g_finger_id = 0;
++float g_finger_y0 = 0.0f, g_finger_y = 0.0f;
++
++void finger_event(const SDL_TouchFingerEvent &f, Uint32 type) {
++    if (!g_ctx || g_w <= 0 || (g_finger && f.fingerID != g_finger_id)) return;
++    ImGuiContext *prev = ImGui::GetCurrentContext();
++    ImGui::SetCurrentContext(g_ctx);
++    ImGuiIO &io = ImGui::GetIO();
++    const float x = f.x * (float)g_w, y = f.y * (float)g_h;
++    if (type == SDL_EVENT_FINGER_DOWN) {
++        g_finger = true;
++        g_drag = false;
++        g_finger_id = f.fingerID;
++        g_finger_y0 = g_finger_y = y;
++        io.AddMousePosEvent(x, y);
++        io.AddMouseButtonEvent(0, true);
++    } else if (g_finger && type == SDL_EVENT_FINGER_MOTION) {
++        if (!g_drag && std::fabs(y - g_finger_y0) > (float)g_h * 0.025f) {
++            g_drag = true;       // no longer a tap: release off every row
++            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
++            io.AddMouseButtonEvent(0, false);
++            io.AddMousePosEvent(x, g_finger_y0);
++        }
++        if (g_drag) {
++            // ImGui scrolls five text lines per wheel unit; the menu's text
++            // is 3.6% of the short side (runtime_ui_imgui.cpp).
++            io.AddMouseWheelEvent(0.0f, (y - g_finger_y) / ((float)g_h * 0.036f * 5.0f));
++            g_finger_y = y;
++        }
++    } else if (g_finger) {
++        if (!g_drag) io.AddMouseButtonEvent(0, false);
++        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
++        g_finger = false;
++    }
++    ImGui::SetCurrentContext(prev);
++}
++#endif
++
+ int key_input(int key) {
+     switch (key) {
+     case SDLK_UP: return RECOMP_RUNTIME_UI_INPUT_UP;
+@@ -95,6 +140,13 @@ int sdl_event(const void *p) {
+         return 1;
+     }
+     if (!open) return 0;
++#if defined(__ANDROID__)
++    if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
++        e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
++        finger_event(e.tfinger, e.type);
++        return 1;
++    }
++#endif
+     switch (e.type) {  // the game sees no input while the menu is open
+     case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+     case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: case SDL_EVENT_MOUSE_WHEEL:
+@@ -117,6 +169,15 @@ void draw(int w, int h) {
+         g_ctx = ImGui::CreateContext();
+         ImGui::SetCurrentContext(g_ctx);
+         ImGui::GetIO().IniFilename = nullptr;
++#if defined(__ANDROID__)
++        // The built-in bitmap font is unreadable enlarged on a small screen.
++        const char *font = "assets/fonts/LatoLatin-Regular.ttf";
++        if (std::FILE *f = std::fopen(font, "rb")) {
++            std::fclose(f);
++            ImGui::GetIO().Fonts->AddFontFromFileTTF(
++                font, std::clamp((float)std::min(w, h) * 0.036f, 34.0f, 48.0f));
++        }
++#endif
+     }
+     ImGui::SetCurrentContext(g_ctx);
+     if (!g_gl_ready) g_gl_ready = ImGui_ImplOpenGL3_Init(nullptr);
+@@ -126,7 +187,12 @@ void draw(int w, int h) {
+     io.DisplayFramebufferScale = ImVec2(1, 1);
+     // Keyboard/controller driven: no mouse position, so hover never moves the
+     // model's selection under the player.
++#if defined(__ANDROID__)
++    g_w = w;
++    g_h = h;                     // finger_event() owns the position
++#else
+     io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
++#endif
+     const uint64_t now = SDL_GetPerformanceCounter();
+     const uint64_t frequency = SDL_GetPerformanceFrequency();
+     io.DeltaTime = g_last_ns && now > g_last_ns && frequency

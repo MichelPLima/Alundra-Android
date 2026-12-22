@@ -23,6 +23,7 @@
 
 #define ALU_SESSION_ENV "ALUNDRA_SESSION_STARTED"
 
+#if !defined(__ANDROID__)
 static int alundra_exe_dir(char *dir, size_t cap) {
 #if defined(_WIN32)
     DWORD n = GetModuleFileNameA(NULL, dir, (DWORD)cap);
@@ -87,10 +88,13 @@ static void alundra_reset_cheats(void) {
     free(out);
 }
 
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor))
 static void alundra_register_menu(void) {
     psx_menu_set_provider(recomp_ui_psx_menu_provider());
+#if !defined(__ANDROID__)   /* Android: o launcher do app faz isto, pois o reinicio nao herda o ambiente */
     if (!getenv(ALU_SESSION_ENV)) {
         alundra_reset_cheats();
 #if defined(_WIN32)
@@ -99,5 +103,6 @@ static void alundra_register_menu(void) {
         setenv(ALU_SESSION_ENV, "1", 1);
 #endif
     }
+#endif
 }
 #endif
