@@ -16,22 +16,26 @@ import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
 /**
- * O disco do jogo, em files/disc/. O app só roda a Definitive Edition 4.1 PT-BR, e há dois jeitos de tê-la: importar o
- * .bin já pronto, ou importar o disco americano e depois o .xdelta oficial, que é aplicado aqui.
+ * O disco do jogo, em files/disc/. Fica um por vez: importar outra edição troca a que está lá, e cada uma tem os seus
+ * cartões de memória. A Definitive Edition também pode sair do disco americano com o .xdelta oficial, aplicado aqui.
  */
 object Disco {
-    enum class Estado { FALTA, FALTA_PATCH, PRONTO }
+    /** [config] é o arquivo de configuração do motor para este disco. */
+    enum class Edicao(val arquivo: String, val tamanho: Long, val sha256: String, val config: String, val nome: Int, val pronta: Int) {
+        USA(BuildConfig.USA_ARQUIVO, BuildConfig.USA_TAMANHO, BuildConfig.USA_SHA256, "game-usa.toml", R.string.disco_usa, R.string.usa_ok),
+        PTBR(BuildConfig.PTBR_ARQUIVO, BuildConfig.PTBR_TAMANHO, BuildConfig.PTBR_SHA256, "game.toml", R.string.disco_ptbr, R.string.ptbr_ok),
+    }
 
     private fun pasta(c: Context) = File(Arquivos.pasta(c), "disc")
-    private fun pronto(c: Context) = File(pasta(c), BuildConfig.DISCO_ARQUIVO)
-    private fun original(c: Context) = File(pasta(c), "original.bin")
-    fun cue(c: Context) = File(pasta(c), BuildConfig.DISCO_ARQUIVO.removeSuffix(".bin") + ".cue")
+    private fun bin(c: Context, e: Edicao) = File(pasta(c), e.arquivo)
+    fun cue(c: Context, e: Edicao) = File(pasta(c), e.arquivo.removeSuffix(".bin") + ".cue")
 
-    /** Os arquivos só ganham o nome final depois de conferidos, então o tamanho basta. */
-    fun estado(c: Context) = when {
-        pronto(c).length() == BuildConfig.DISCO_TAMANHO && cue(c).isFile -> Estado.PRONTO
-        original(c).length() == BuildConfig.ORIGINAL_TAMANHO -> Estado.FALTA_PATCH
-        else -> Estado.FALTA
+    /** A edição importada. Os arquivos só ganham o nome final depois de conferidos, então o tamanho basta. */
+    fun edicao(c: Context): Edicao? {
+        // Até a 0.1.0 o disco americano esperava o patch com este nome
+        val antigo = File(pasta(c), "original.bin")
+        if(antigo.length() == Edicao.USA.tamanho && antigo.renameTo(bin(c, Edicao.USA))) gravarCue(c, Edicao.USA)
+        return Edicao.entries.lastOrNull { bin(c, it).length() == it.tamanho && cue(c, it).isFile }
     }
 
     /** Importa um .bin, um .zip com ele ou o .xdelta, pelo conteúdo. Devolve o texto do resultado. */
@@ -66,7 +70,8 @@ object Disco {
     }
 
     private fun copiar(c: Context, e: InputStream, progresso: (Int) -> Unit): Int {
-        if(!cabe(c, BuildConfig.ORIGINAL_TAMANHO)) return R.string.sem_espaco
+        val maior = Edicao.entries.maxOf { it.tamanho }
+        if(!cabe(c, maior)) return R.string.sem_espaco
         val temp = File(pasta(c), "importando.parte")
         try {
             val hash = gravar(temp) { saida ->
@@ -76,48 +81,50 @@ object Disco {
                     val n = e.read(b)
                     if(n < 0) break
                     total += n
-                    if(total > BuildConfig.ORIGINAL_TAMANHO) return R.string.disco_errado
+                    if(total > maior) return R.string.disco_errado
                     saida.write(b, 0, n)
-                    progresso((total * 1000 / BuildConfig.ORIGINAL_TAMANHO).toInt())
+                    progresso((total * 1000 / maior).toInt())
                 }
             }
-            return when(hash) {
-                BuildConfig.DISCO_SHA256 -> concluir(c, temp)
-                BuildConfig.ORIGINAL_SHA256 -> {
-                    mover(temp, original(c))
-                    R.string.original_ok
-                }
-                else -> R.string.disco_errado
-            }
+            val edicao = Edicao.entries.find { it.sha256 == hash } ?: return R.string.disco_errado
+            return concluir(c, temp, edicao)
         } finally {
             temp.delete()
         }
     }
 
     private fun aplicarPatch(c: Context, patch: InputStream, progresso: (Int) -> Unit): Int {
-        if(estado(c) == Estado.PRONTO) return R.string.disco_ok
-        if(estado(c) != Estado.FALTA_PATCH) return R.string.patch_sem_disco
-        if(!cabe(c, BuildConfig.DISCO_TAMANHO)) return R.string.sem_espaco
+        val destino = Edicao.PTBR
+        when(edicao(c)) {
+            destino -> return destino.pronta
+            Edicao.USA -> {}
+            else -> return R.string.patch_sem_disco
+        }
+        if(!cabe(c, destino.tamanho)) return R.string.sem_espaco
         val temp = File(pasta(c), "importando.parte")
         try {
-            val hash = FileChannel.open(original(c).toPath(), StandardOpenOption.READ).use { canal ->
+            val hash = FileChannel.open(bin(c, Edicao.USA).toPath(), StandardOpenOption.READ).use { canal ->
                 val origem = canal.map(FileChannel.MapMode.READ_ONLY, 0, canal.size())
                 gravar(temp) { saida ->
-                    Vcdiff(patch, origem).aplicar(saida) { progresso((it * 1000 / BuildConfig.DISCO_TAMANHO).toInt()) }
+                    Vcdiff(patch, origem).aplicar(saida) { progresso((it * 1000 / destino.tamanho).toInt()) }
                 }
             }
-            return if(hash == BuildConfig.DISCO_SHA256) concluir(c, temp) else R.string.patch_errado
+            return if(hash == destino.sha256) concluir(c, temp, destino) else R.string.patch_errado
         } finally {
             temp.delete()
         }
     }
 
-    private fun concluir(c: Context, temp: File): Int {
-        mover(temp, pronto(c))
-        cue(c).writeText("FILE \"${BuildConfig.DISCO_ARQUIVO}\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n")
-        original(c).delete() // só a cópia do app
-        return R.string.disco_ok
+    private fun concluir(c: Context, temp: File, edicao: Edicao): Int {
+        mover(temp, bin(c, edicao))
+        gravarCue(c, edicao)
+        // Só a cópia do app; os saves da outra edição ficam
+        for(outra in Edicao.entries - edicao) { bin(c, outra).delete(); cue(c, outra).delete() }
+        return edicao.pronta
     }
+
+    private fun gravarCue(c: Context, e: Edicao) =
+        cue(c, e).writeText("FILE \"${e.arquivo}\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n")
 
     private inline fun gravar(destino: File, escrever: (OutputStream) -> Unit): String {
         destino.parentFile?.mkdirs()

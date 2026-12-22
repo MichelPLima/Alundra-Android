@@ -64,7 +64,7 @@ class LauncherActivity : Activity() {
         window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         montar()
         if(savedInstanceState == null) buscarVersao(true)
-        escolher(if(Disco.estado(this) == Disco.Estado.PRONTO) 0 else 1)
+        escolher(if(Disco.edicao(this) != null) 0 else 1)
     }
 
     override fun onConfigurationChanged(nova: Configuration) {
@@ -218,16 +218,12 @@ class LauncherActivity : Activity() {
     }
 
     private fun atualizar() {
-        val estado = Disco.estado(this)
-        jogar.isEnabled = estado == Disco.Estado.PRONTO && !ocupado
+        val edicao = Disco.edicao(this)
+        jogar.isEnabled = edicao != null && !ocupado
         opcoes.drop(1).forEach { it.isEnabled = !ocupado }
         opcaoAtualizar.setText(if(nova == null) R.string.atualizar else R.string.atualizar_agora)
-        valorDisco.setText(when(estado) {
-            Disco.Estado.PRONTO -> R.string.disco_pronto
-            Disco.Estado.FALTA_PATCH -> R.string.disco_falta_patch
-            Disco.Estado.FALTA -> R.string.disco_falta
-        })
-        valorDisco.setTextColor(if(estado == Disco.Estado.PRONTO) Cores.CREME else Cores.DOURADO)
+        valorDisco.setText(edicao?.nome ?: R.string.disco_falta)
+        valorDisco.setTextColor(if(edicao != null) Cores.CREME else Cores.DOURADO)
         val temControle = InputDevice.getDeviceIds().any { id ->
             InputDevice.getDevice(id)?.let { !it.isVirtual && it.supportsSource(InputDevice.SOURCE_GAMEPAD) } == true
         }
@@ -243,7 +239,11 @@ class LauncherActivity : Activity() {
         nova?.takeIf { i == opcoes.lastIndex }?.let { return falar(getString(R.string.atualizar_ha, it.nome, emMega(it))) }
         falar(getString(when(i) {
             0 -> R.string.sobre_jogar
-            1 -> if(Disco.estado(this) == Disco.Estado.FALTA_PATCH) R.string.sobre_patch else R.string.sobre_importar
+            1 -> when(Disco.edicao(this)) {
+                null -> R.string.sobre_importar
+                Disco.Edicao.USA -> R.string.sobre_patch
+                Disco.Edicao.PTBR -> R.string.sobre_trocar
+            }
             opcoes.lastIndex -> R.string.sobre_atualizar
             else -> R.string.sobre_log
         }))

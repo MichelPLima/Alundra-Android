@@ -106,6 +106,7 @@ def main():
     dados = a.saida / "assets/dados"
     dados.mkdir(parents=True)
     shutil.copy2(BUILD / "game.toml", dados)
+    shutil.copy2(RAIZ / "game-usa.toml", dados)
     for pasta in ("bios", "assets"):
         if (BUILD / pasta).is_dir():
             shutil.copytree(BUILD / pasta, dados / pasta)

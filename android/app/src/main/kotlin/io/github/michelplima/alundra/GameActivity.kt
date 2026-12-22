@@ -23,8 +23,11 @@ class GameActivity : SDLActivity() {
     override fun getLibraries() = arrayOf("main")
     override fun getMainFunction() = "main"
 
-    override fun getArguments() = arrayOf("--no-launcher", "--renderer", "opengl", "--disc", Disco.cue(this).path) +
-        linhas("args.txt")
+    override fun getArguments(): Array<String> {
+        val edicao = Disco.edicao(this) ?: Disco.Edicao.PTBR // sem disco, o motor mostra o erro
+        return arrayOf("--no-launcher", "--renderer", "opengl", "--game", File(Arquivos.pasta(this), edicao.config).path,
+            "--disc", Disco.cue(this, edicao).path) + linhas("args.txt")
+    }
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)

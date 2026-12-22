@@ -37,17 +37,18 @@ android {
         minSdk = 29
         targetSdk = 36
         // A cada release, aumente os dois. -PversaoTeste=0.0.1 faz um APK "antigo", para testar a atualização pelo app
-        versionCode = 1
-        versionName = findProperty("versaoTeste") as String? ?: "0.1.0"
+        versionCode = 2
+        versionName = findProperty("versaoTeste") as String? ?: "0.2.0"
         buildConfigField("String", "REPOSITORIO", "\"MichelPLima/Alundra-Android\"") // onde o app procura atualizações
         ndk { abiFilters += "arm64-v8a" } // o motor só tem troca de contexto para ARM64
 
-        buildConfigField("String", "DISCO_ARQUIVO", "\"${lerChave(jogo, """bin_name = "([^"]+)"""")}\"")
-        buildConfigField("long", "DISCO_TAMANHO", lerChave(jogo, """known_sizes = \[(\d+)\]""") + "L")
-        buildConfigField("String", "DISCO_SHA256", "\"6b995574535530afe71d9969b19c4c09707700ae7c947ff655e89aa61cc2165b\"")
-        // Alundra (USA) (Rev 1), sobre o qual o patch é aplicado
-        buildConfigField("long", "ORIGINAL_TAMANHO", "600359760L")
-        buildConfigField("String", "ORIGINAL_SHA256", "\"44fea815b5198e1f5c9336b8b531e20c6e3ae09c969168e03c224c791b28768f\"")
+        buildConfigField("String", "PTBR_ARQUIVO", "\"${lerChave(jogo, """bin_name = "([^"]+)"""")}\"")
+        buildConfigField("long", "PTBR_TAMANHO", lerChave(jogo, """known_sizes = \[(\d+)\]""") + "L")
+        buildConfigField("String", "PTBR_SHA256", "\"6b995574535530afe71d9969b19c4c09707700ae7c947ff655e89aa61cc2165b\"")
+        // Alundra (USA) (Rev 1): roda como está (game-usa.toml), e sobre ele o patch é aplicado
+        buildConfigField("String", "USA_ARQUIVO", "\"alundra-usa.bin\"")
+        buildConfigField("long", "USA_TAMANHO", "600359760L")
+        buildConfigField("String", "USA_SHA256", "\"44fea815b5198e1f5c9336b8b531e20c6e3ae09c969168e03c224c791b28768f\"")
     }
 
     buildTypes {

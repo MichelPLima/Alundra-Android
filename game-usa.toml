@@ -1,0 +1,39 @@
+# Alundra (USA) (Rev 1), o disco original. O executavel do disco ja e a abertura do jogo (SLUS_005.53, 0x80020000); ela
+# carrega o jogo (ALUN_CD.EXE), o mesmo programa da Definitive Edition: so diferem os nomes de dois arquivos de dados.
+# So o app usa este arquivo (--game). Nenhum codigo e gerado deste disco: ele roda no interpretador e no que game.toml
+# compilou, quando os bytes sao os mesmos.
+
+[game]
+name = "Alundra"
+id = "SLUS-00553"
+players = 1
+exe = "disc/SLUS_005.53"
+disc = "disc/alundra-usa.cue"
+load_address = "0x80020000"
+entry_pc = "0x80036044"
+text_size = "0x0012E800"
+stack_base = "0x801FFFF0"
+
+# O motor exige este bloco para abrir o arquivo; os enderecos sao os mesmos nas duas edicoes.
+[recompiler]
+seeds = "seeds/menu_funcs.txt"
+strict = true
+mod_instruction_sites = ["0x8002D1CC", "0x8002D204", "0x8002D1EC", "0x8002D2F0", "0x8002D4B0", "0x8002D778", "0x8005E6B0", "0x8005E6F8", "0x8005E7B8", "0x8002D7A4", "0x8005F784", "0x8008952C", "0x8002E150", "0x8004D588", "0x8004D6B4", "0x800261A4", "0x8002E888", "0x8002D1B8"]
+
+# Cada edicao tem os seus cartoes de memoria
+[runtime]
+window_title = "Alundra"
+memcard_dir = "saves/usa"
+overlay_cache = true
+# A faixa do executavel nao tem codigo compilado: roda da RAM, como os programas que o jogo carrega depois.
+overlay_region_floor = "0x00010000"
+
+[video]
+renderer = "opengl"
+aspect_ratio = "4:3"
+
+[controller]
+default_mode = "digital"
+
+[widescreen]
+full_2d = true

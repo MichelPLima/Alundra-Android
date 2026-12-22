@@ -25,7 +25,7 @@ class VcdiffTest {
             val origem = canal.map(FileChannel.MapMode.READ_ONLY, 0, canal.size())
             File(patch!!).inputStream().use { p -> Vcdiff(p, origem).aplicar(DigestOutputStream(OutputStream.nullOutputStream(), hash)) { total = it } }
         }
-        assertEquals(BuildConfig.DISCO_TAMANHO, total)
-        assertEquals(BuildConfig.DISCO_SHA256, hash.digest().joinToString("") { "%02x".format(it) })
+        assertEquals(BuildConfig.PTBR_TAMANHO, total)
+        assertEquals(BuildConfig.PTBR_SHA256, hash.digest().joinToString("") { "%02x".format(it) })
     }
 }

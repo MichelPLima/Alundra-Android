@@ -1,6 +1,6 @@
 # Alundra
 
-> **Android port:** this branch adds an unofficial app for Android 10+ (arm64), based on the Definitive Edition 4.1 (PT-BR). See [android/README.md](android/README.md) (Portuguese) and the [releases](https://github.com/MichelPLima/Alundra-Android/releases/latest). Everything below describes the original PC project.
+> **Android port:** this branch adds an unofficial app for Android 10+ (arm64), based on the Definitive Edition 4.1 (PT-BR). It also runs the original USA disc. See [android/README.md](android/README.md) (Portuguese) and the [releases](https://github.com/MichelPLima/Alundra-Android/releases/latest). Everything below describes the original PC project.
 
 <!-- retcomm-readme-metrics -->
 [![GitHub downloads (all assets, all releases)](https://img.shields.io/github/downloads/Benexdrake/Alundra-Recomp/total)](https://github.com/Benexdrake/Alundra-Recomp/releases)
