@@ -96,16 +96,22 @@ O patch do motor traz um caminho rápido para as instruções comuns, em `dirty_
 resultado do caminho completo, compile esse arquivo com `-DPSX_INTERP_FAST_CHECK`: cada instrução roda pelos dois, e as
 diferenças saem no `alundra.log`.
 
-Medido no Odin 2 com o build `release`, disco 4.1 PT-BR (navio: 45 s por rodada; menu: 20 s):
+Medido no Odin 2 com o build `release`, disco 4.1 PT-BR, em rodadas seguidas (trabalho: ms por segundo, com
+`PSX_RUNTIME_PERF_DIAG=1` em `env.txt`):
 
-| Cena | 0.3.0 | 0.3.1 |
+| Cena | 0.3.1 | 0.3.2 |
 |---|---|---|
-| Abertura no navio | 59,3 a 59,6 fps; 2, 1 e 0 falhas de som | 58,8 a 59,2 fps; nenhuma falha em 3 rodadas |
-| Menu de itens | 54,9 a 55,2 fps; 9 falhas por rodada | 55,4 a 55,5 fps; 8 ou 9 falhas por rodada |
+| Abertura no navio | 54 fps; trabalho 957; 12 falhas de som em 21 s | 60 fps; trabalho 544; nenhuma falha em 3 rodadas |
+| Menu de itens | 47 fps; trabalho 960; 12 falhas em 12 s | 60 fps; trabalho 570; nenhuma falha em 2 rodadas |
+
+Compare só rodadas feitas em seguida: horas antes, no mesmo aparelho, a 0.3.1 fez 59 fps no navio e 55 no menu.
+
+A diferença é `PSX_DISPLAY_RING=0`, em `GameActivity.kt`. O motor guardava cada quadro mostrado, para depuração: esperava a
+placa de vídeo a cada quadro e gastava 64 MB. `PSX_DISPLAY_RING=1` em `env.txt` liga de novo.
 
 Quando o jogo se atrasa mais de um quadro, o motor deixa de apresentar um (no máximo um em três), mas só se apresentar estiver
-custando mais de 1/8 do quadro. No menu de itens o próprio jogo leva cerca de 17,7 ms por quadro: pular ali derrubava a imagem
-para 40 fps sem acabar com as falhas. `PSX_LATE_PRESENT_SKIP=0` em `env.txt` desliga o pulo.
+custando mais de 1/8 do quadro. Se é o próprio jogo que não cabe no quadro, pular derruba a imagem sem acabar com as falhas: foi
+o que aconteceu no menu de itens antes da 0.3.2. `PSX_LATE_PRESENT_SKIP=0` em `env.txt` desliga o pulo.
 
 `PSX_FORCE_INTERP=1`, que ajudou no Arc the Lad, não muda nada aqui: o jogo roda fora da faixa do executável principal e já vai
 direto para o interpretador.

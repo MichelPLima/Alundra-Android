@@ -37,8 +37,8 @@ android {
         minSdk = 29
         targetSdk = 36
         // A cada release, aumente os dois. -PversaoTeste=0.0.1 faz um APK "antigo", para testar a atualização pelo app
-        versionCode = 4
-        versionName = findProperty("versaoTeste") as String? ?: "0.3.1"
+        versionCode = 5
+        versionName = findProperty("versaoTeste") as String? ?: "0.3.2"
         buildConfigField("String", "REPOSITORIO", "\"MichelPLima/Alundra-Android\"") // onde o app procura atualizações
         ndk { abiFilters += "arm64-v8a" } // o motor só tem troca de contexto para ARM64
 
