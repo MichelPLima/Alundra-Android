@@ -96,5 +96,19 @@ O patch do motor traz um caminho rápido para as instruções comuns, em `dirty_
 resultado do caminho completo, compile esse arquivo com `-DPSX_INTERP_FAST_CHECK`: cada instrução roda pelos dois, e as
 diferenças saem no `alundra.log`.
 
+Medido no Odin 2 com o build `release`, disco 4.1 PT-BR (navio: 45 s por rodada; menu: 20 s):
+
+| Cena | 0.3.0 | 0.3.1 |
+|---|---|---|
+| Abertura no navio | 59,3 a 59,6 fps; 2, 1 e 0 falhas de som | 58,8 a 59,2 fps; nenhuma falha em 3 rodadas |
+| Menu de itens | 54,9 a 55,2 fps; 9 falhas por rodada | 55,4 a 55,5 fps; 8 ou 9 falhas por rodada |
+
+Quando o jogo se atrasa mais de um quadro, o motor deixa de apresentar um (no máximo um em três), mas só se apresentar estiver
+custando mais de 1/8 do quadro. No menu de itens o próprio jogo leva cerca de 17,7 ms por quadro: pular ali derrubava a imagem
+para 40 fps sem acabar com as falhas. `PSX_LATE_PRESENT_SKIP=0` em `env.txt` desliga o pulo.
+
+`PSX_FORCE_INTERP=1`, que ajudou no Arc the Lad, não muda nada aqui: o jogo roda fora da faixa do executável principal e já vai
+direto para o interpretador.
+
 O teste do aplicador de patch usa os arquivos reais, se `ALUNDRA_ORIGINAL` e `ALUNDRA_PATCH` apontarem para eles:
 `./gradlew testDebugUnitTest`.

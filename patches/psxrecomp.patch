@@ -2145,7 +2145,7 @@ index ceb00dea..c2b864f7 100644
      char** av = argv;
      if (!argv || !argv[0]) return;
 diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
-index c624e596..92e89eb4 100644
+index c624e596..96890c8d 100644
 --- a/runtime/src/main.cpp
 +++ b/runtime/src/main.cpp
 @@ -219,6 +219,10 @@ static constexpr bool kLauncherNativeMouse = false;
@@ -2210,7 +2210,29 @@ index c624e596..92e89eb4 100644
  }
  
  static std::filesystem::path resolve_persisted_disc_path(
-@@ -7676,16 +7709,42 @@ extern "C" int psx_mod_read_local_pad_sticks(uint32_t player,
+@@ -3896,6 +3929,21 @@ static std::filesystem::path default_memcard_dir(const char* argv0) {
+ 
+ static void close_controller(void);
+ static void shutdown_runtime(void);
++/* The player asked to quit and shutdown_runtime() has run. On Android the
++ * activity, audio and system threads outlive exit(): the static destructors
++ * free mutexes they still lock, and bionic aborts the process. Do the exit
++ * handlers' saves here and leave without the destructors. */
++[[noreturn]] static void leave_process(void) {
++#if defined(__ANDROID__)
++    memcard_flush_all();
++    game_options_save_now();
++    psx_stderr_async_shutdown();
++    std::fflush(nullptr);
++    _exit(0);
++#else
++    std::exit(0);
++#endif
++}
+ /* The in-game menu's lobby started a match while a local game ran: the game
+  * session ends but the pending launch (and its seats/signals) must survive
+  * into the launcher loop that starts it. */
+@@ -7676,16 +7724,42 @@ extern "C" int psx_mod_read_local_pad_sticks(uint32_t player,
   * disconnected. `guarded` (savestate input guard) delivers neutral buttons and
   * sticks but still resolves presence/type. No mouse or source side effects:
   * those are layered on top by pad_ext_resolve(). */
@@ -2255,7 +2277,7 @@ index c624e596..92e89eb4 100644
  }
  
  /* The host layer's PSX word expressed as the Xbox-layout SDL buttons a
-@@ -7707,6 +7766,28 @@ static const struct { int sdl; uint16_t psx; } kHostLayerButtons[] = {
+@@ -7707,6 +7781,28 @@ static const struct { int sdl; uint16_t psx; } kHostLayerButtons[] = {
      { SDL_CONTROLLER_BUTTON_DPAD_RIGHT, PAD_RIGHT },
  };
  
@@ -2284,7 +2306,65 @@ index c624e596..92e89eb4 100644
  static uint32_t host_layer_sdl_held(uint16_t word) {
      uint32_t held = 0;
      for (const auto& b : kHostLayerButtons)
-@@ -11377,6 +11458,20 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+@@ -9907,7 +10003,7 @@ static void runtime_menu_host_loop(void) {
+                 psx_runtime_menu_close();
+                 psx_crash_trace_set_exit_origin("sdl_window_close");
+                 shutdown_runtime();
+-                std::exit(0);
++                leave_process();
+             } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+                 refresh_player_devices();
+             } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+@@ -9978,7 +10074,7 @@ static void rewind_host_pause_loop(void) {
+             if (ev.type == SDL_QUIT) {
+                 psx_crash_trace_set_exit_origin("sdl_window_close");
+                 shutdown_runtime();
+-                std::exit(0);
++                leave_process();
+             } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+                 refresh_player_devices();
+             } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+@@ -10041,7 +10137,7 @@ static void host_pause_loop(void) {
+             if (ev.type == SDL_QUIT) {
+                 psx_crash_trace_set_exit_origin("sdl_window_close");
+                 shutdown_runtime();
+-                std::exit(0);
++                leave_process();
+             } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+                 refresh_player_devices();
+             } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+@@ -10166,7 +10262,7 @@ static void savestate_menu_host_pause_loop(void) {
+             if (ev.type == SDL_QUIT) {
+                 psx_crash_trace_set_exit_origin("sdl_window_close");
+                 shutdown_runtime();
+-                std::exit(0);
++                leave_process();
+             } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+                 refresh_player_devices();
+             } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+@@ -10353,7 +10449,7 @@ static bool drain_host_events() {
+             }
+             psx_crash_trace_set_exit_origin("sdl_window_close");
+             shutdown_runtime();
+-            std::exit(0);
++            leave_process();
+         } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+             refresh_player_devices();
+         } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+@@ -10992,6 +11088,12 @@ static void replay_record_sampled_input(void) {
+ 
+ static bool s_capture_load_pending;
+ 
++#if defined(__ANDROID__)
++/* What a present costs the guest thread, mostly the wait inside the swap:
++ * start of the present in progress, and a moving average over the last ones. */
++static uint64_t s_present_begin = 0, s_present_cost = 0;
++#endif
++
+ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+     NetplayVblankEpilogue ep{};
+     if (s_capture_load_pending) {
+@@ -11377,6 +11479,20 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
       * old fast_boot snapshot restore; all guest timing is authentic. */
      if (psx_bios_hle_boot_turbo_active())
          turbo_loads_active = 1;
@@ -2305,7 +2385,72 @@ index c624e596..92e89eb4 100644
      probe_turbo = turbo_loads_active;
      turbo_loads_set_engaged(turbo_loads_active);
  
-@@ -13245,8 +13340,16 @@ namespace {
+@@ -11638,6 +11754,40 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+         s_netplay_depth24_present_skip = 0;
+     }
+ 
++#if defined(__ANDROID__)
++    /* Android never lets a swap return faster than the display refreshes, even
++     * with swap interval 0: on a 60 Hz display a frame that misses its refresh
++     * is lost for good, the guest stays below 59.94 Hz and the audio ring runs
++     * dry. When the guest is more than a frame late, leave one present out (at
++     * most one in three): the swap's wait goes back to the guest, which catches
++     * up. Every guest frame still runs. PSX_LATE_PRESENT_SKIP=0 turns it off.
++     * Only while presents cost over an eighth of a frame: when the guest's own
++     * work is what does not fit (Alundra's item menu: 17.7 ms of work, 0.5 ms of
++     * present), skipping gives nothing back and only drops the picture rate. */
++    {
++        static int enabled = -1, since_skip = 0;
++        if (enabled < 0) {
++            const char *e = std::getenv("PSX_LATE_PRESENT_SKIP");
++            enabled = !(e && e[0] == '0');
++        }
++        ++since_skip;
++        if (enabled && since_skip >= 3 && !manual_turbo_active && !turbo_load_paced &&
++            !psx_netplay_active() && !psx_selfcheck_resim_active() &&
++            present_should_wall_pace() && s_frame_pacer.next_deadline) {
++            const uint64_t period = (uint64_t)((double)SDL_GetPerformanceFrequency() *
++                                               (g_frame_period_ms / 1000.0));
++            if (s_present_cost > period / 8u &&
++                SDL_GetPerformanceCounter() > s_frame_pacer.next_deadline + period + period / 4u) {
++                since_skip = 0;
++                frame_pacer_wait(&s_frame_pacer, g_frame_period_ms);   /* late: only moves the deadline */
++                latency_ring_mark(LAT_PACED);
++                ep.skip_pace = 1;
++                return ep;
++            }
++        }
++    }
++#endif
++
+     /* Offline wall-clock pacing before present. Skipped when driver vsync
+      * owns cadence (~60 Hz panel) so the two waits cannot double-block.
+      * Netplay paces in the epilogue AFTER present so Swap overlaps the
+@@ -11755,6 +11905,9 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+     /* ---- Display from our VRAM ---- */
+     /* Canonical presentation/present span. It starts here and ends at function
+      * exit, so skipped presents still contribute; pacer is measured above. */
++#if defined(__ANDROID__)
++    s_present_begin = SDL_GetPerformanceCounter();
++#endif
+     RuntimePerfSectionScope canonical_scope(&g_runtime_perf.canonical_ticks);
+     probe_reached = 1;
+     uint32_t w = 0, h = 0, present_h = 0;
+@@ -13087,6 +13240,13 @@ extern "C" int psx_dynres_status_json(char *out, int cap) {
+ static void sdl_vblank_present(void) {
+     sync_guest_cadence_to_video_standard();
+     NetplayVblankEpilogue ep = sdl_vblank_present_body();
++#if defined(__ANDROID__)
++    if (s_present_begin) {
++        const uint64_t cost = SDL_GetPerformanceCounter() - s_present_begin;
++        s_present_cost = (s_present_cost * 15u + cost) / 16u;
++        s_present_begin = 0;
++    }
++#endif
+     render_thread_vblank();
+     /* Selfcheck span-end rewind: after present-body C++ RAII, before any
+      * further guest progress. Longjmps on success — keeps every resim load
+@@ -13245,8 +13405,16 @@ namespace {
      }
  #endif
  
@@ -2324,7 +2469,7 @@ index c624e596..92e89eb4 100644
          g_launcher_disc_path = disc_path;
          std::memset(out, 0, sizeof(*out));
          if (s_board_inputs) {
-@@ -19592,6 +19695,14 @@ int ovl_sink(const void* ev, void*) { return g_ovl && g_ovl->event ? g_ovl->even
+@@ -19592,6 +19760,14 @@ int ovl_sink(const void* ev, void*) { return g_ovl && g_ovl->event ? g_ovl->even
  void ovl_draw(int w, int h, void*) { if (g_ovl && g_ovl->draw) g_ovl->draw(g_ovl->ctx, w, h); }
  }  // namespace
  
@@ -2339,7 +2484,16 @@ index c624e596..92e89eb4 100644
  /* Main thread, once per GL context (windowed OpenGL only). */
  #if defined(__has_include)
  #if __has_include("recomp_ui_psx_menu.h")
-@@ -19953,7 +20064,83 @@ static const PsxRuntimeMenuHost kRuntimeMenuHost = {
+@@ -19891,7 +20067,7 @@ static void host_pause_service(void) {
+         } else {
+             psx_crash_trace_set_exit_origin("menu_quit");
+             shutdown_runtime();
+-            std::exit(0);
++            leave_process();
+         }
+     }
+ }
+@@ -19953,7 +20129,83 @@ static const PsxRuntimeMenuHost kRuntimeMenuHost = {
      nullptr, runtime_menu_setting_get, runtime_menu_setting_set, runtime_menu_setting_enabled,
  };
  
@@ -2423,7 +2577,7 @@ index c624e596..92e89eb4 100644
      psx_disc_warning_set("");
      g_main_argc = argc;
      g_main_argv = argv;
-@@ -21148,6 +21335,10 @@ int main(int argc, char** argv) {
+@@ -21148,6 +21400,10 @@ int main(int argc, char** argv) {
           * game colors in the in-game menu. */
          launcher_theme_load_game_overrides(
              (exe_dir_from_argv(argv[0]) / "assets" / "theme_game.ini").string().c_str());
@@ -2434,7 +2588,7 @@ index c624e596..92e89eb4 100644
  #endif
          g_lnch_settings_path = settings_path;
          g_overlay_settings_path = settings_path;
-@@ -23725,6 +23916,10 @@ session_reboot:
+@@ -23725,6 +23981,10 @@ session_reboot:
                          "cannot start.\n\nSDL_CreateWindow: ") + SDL_GetError());
      }
      psx_apply_window_icon(sdl_window, argv[0]);
