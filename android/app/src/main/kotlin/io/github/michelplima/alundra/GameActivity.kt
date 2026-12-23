@@ -35,6 +35,8 @@ class GameActivity : SDLActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // O motor guardava cada quadro para depuração: esperava a placa de vídeo e gastava 64 MB
+        Os.setenv("PSX_DISPLAY_RING", "0", true)
         // Para desenvolvimento: env.txt (CHAVE=valor) e args.txt (um argumento por linha) na pasta de dados
         for(linha in linhas("env.txt")) if('=' in linha) Os.setenv(linha.substringBefore('=').trim(), linha.substringAfter('=').trim(), true)
         super.onCreate(savedInstanceState)
